@@ -1,12 +1,33 @@
 <!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-subject="sizheng">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <meta name="description" content="C 语言模拟题刷题网站：174 道选择题与填空题，支持顺序练习、随机乱序、错题本与本地进度保存。">
-  <meta name="theme-color" content="#17231E">
-  <title>C 刷题室 · C 语言模拟题练习</title>
-  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%2317231E'/%3E%3Ctext x='32' y='42' font-size='30' text-anchor='middle' fill='%23FF8A5B' font-family='monospace' font-weight='bold'%3E%7B%7D%3C/text%3E%3C/svg%3E">
+  <meta name="description" content="期末刷题室：2026《思想道德与法治》与《中国近现代史纲要》在线刷题，支持顺序练习、随机乱序、错题本、主观题背诵与本地进度保存。">
+  <meta name="theme-color" content="#2A1315">
+  <title>期末刷题室 · 思政与史纲题库</title>
+  <script>
+    /* 在样式加载前确定当前科目，避免主题闪烁；?s=sizheng|shigang 优先，其次沿用上次选择 */
+    (function () {
+      var known = { sizheng: 1, shigang: 1 };
+      var m = /[?&]s=([a-z]+)/.exec(location.search);
+      var s = m ? m[1] : "";
+      if (!known[s]) {
+        try { s = localStorage.getItem("shuati-subject") || ""; } catch (e) { s = ""; }
+      }
+      if (!known[s]) s = "sizheng";
+      document.documentElement.setAttribute("data-subject", s);
+      var isShi = s === "shigang";
+      var mt = document.querySelector('meta[name="theme-color"]');
+      if (mt) mt.setAttribute("content", isShi ? "#152A42" : "#2A1315");
+      var link = document.createElement("link");
+      link.rel = "icon";
+      link.href = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='" +
+        (isShi ? "%232C5F8A" : "%23A8322A") + "'/%3E%3Ctext x='32' y='45' font-size='34' text-anchor='middle' fill='%23FFF8EE' font-family='serif' font-weight='bold'%3E" +
+        encodeURIComponent(isShi ? "鉴" : "德") + "%3C/text%3E%3C/svg%3E";
+      document.head.appendChild(link);
+    })();
+  </script>
   <link rel="stylesheet" href="styles.css">
 </head>
 <body>
@@ -14,9 +35,8 @@
   <div id="modal-root"></div>
   <div id="toast-root" class="toast-root" aria-live="polite"></div>
 
-  <script src="data-choice.js"></script>
-  <script src="data-fill.js"></script>
-  <script src="questions.js"></script>
+  <script src="data/sizheng.js"></script>
+  <script src="data/shigang.js"></script>
   <script src="app.js"></script>
 </body>
 </html>
