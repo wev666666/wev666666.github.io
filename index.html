@@ -3,13 +3,18 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <meta name="description" content="期末刷题室：2026《思想道德与法治》与《中国近现代史纲要》在线刷题，支持顺序练习、随机乱序、错题本、主观题背诵与本地进度保存。">
+  <meta name="description" content="期末刷题室：《思想道德与法治》《中国近现代史纲要》与《新视野大学英语 1》在线刷题，支持顺序练习、随机乱序、错题本、主观题背诵、听力播放、汉译英比对与本地进度保存。">
   <meta name="theme-color" content="#2A1315">
-  <title>期末刷题室 · 思政与史纲题库</title>
+  <title>期末刷题室 · 思政、史纲与英语题库</title>
   <script>
-    /* 在样式加载前确定当前科目，避免主题闪烁；?s=sizheng|shigang 优先，其次沿用上次选择 */
+    /* 在样式加载前确定当前科目，避免主题闪烁；?s=sizheng|shigang|english 优先，其次沿用上次选择 */
     (function () {
-      var known = { sizheng: 1, shigang: 1 };
+      var known = { sizheng: 1, shigang: 1, english: 1 };
+      var themes = {
+        sizheng: { color: "#2A1315", accent: "%23A8322A", mark: "德" },
+        shigang: { color: "#152A42", accent: "%232C5F8A", mark: "鉴" },
+        english: { color: "#0F3A35", accent: "%231E7A68", mark: "英" }
+      };
       var m = /[?&]s=([a-z]+)/.exec(location.search);
       var s = m ? m[1] : "";
       if (!known[s]) {
@@ -17,14 +22,14 @@
       }
       if (!known[s]) s = "sizheng";
       document.documentElement.setAttribute("data-subject", s);
-      var isShi = s === "shigang";
+      var t = themes[s] || themes.sizheng;
       var mt = document.querySelector('meta[name="theme-color"]');
-      if (mt) mt.setAttribute("content", isShi ? "#152A42" : "#2A1315");
+      if (mt) mt.setAttribute("content", t.color);
       var link = document.createElement("link");
       link.rel = "icon";
-      link.href = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='" +
-        (isShi ? "%232C5F8A" : "%23A8322A") + "'/%3E%3Ctext x='32' y='45' font-size='34' text-anchor='middle' fill='%23FFF8EE' font-family='serif' font-weight='bold'%3E" +
-        encodeURIComponent(isShi ? "鉴" : "德") + "%3C/text%3E%3C/svg%3E";
+      link.href = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='" + t.accent +
+        "'/%3E%3Ctext x='32' y='45' font-size='34' text-anchor='middle' fill='%23FFF8EE' font-family='serif' font-weight='bold'%3E" +
+        encodeURIComponent(t.mark) + "%3C/text%3E%3C/svg%3E";
       document.head.appendChild(link);
     })();
   </script>
@@ -37,6 +42,7 @@
 
   <script src="data/sizheng.js"></script>
   <script src="data/shigang.js"></script>
+  <script src="data/english.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

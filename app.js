@@ -1,6 +1,6 @@
 /* =========================================================
-   期末刷题室 · 思想道德与法治 / 中国近现代史纲要
-   纯原生 JS，无第三方依赖；两门课的进度分别保存在浏览器 localStorage
+   期末刷题室 · 思想道德与法治 / 中国近现代史纲要 / 大学英语
+   纯原生 JS，无第三方依赖；各门课的进度分别保存在浏览器 localStorage
    ========================================================= */
 (function () {
   "use strict";
@@ -11,15 +11,19 @@
   const SUBJECT = BUNDLES[htmlEl.getAttribute("data-subject")] || BUNDLES[SUBJECT_IDS[0]];
   const DATA = SUBJECT;
   const { questions, chapters, chapterMap, byId, subjective, subjById, meta } = DATA;
+  const IS_EN = SUBJECT.lang === "en";
   const TOTAL = questions.length;
   const SUBJ_TOTAL = subjective.length;
   const STORAGE_KEY = SUBJECT.storageKey;
-  const SUBJ_KIND_ORDER = ["简答", "论述", "材料分析"];
+  const CHAPTER_WORD = SUBJECT.chapterWord || "章节";
+  const CHAPTER_ONE = IS_EN ? "单元" : "章";
+  const CHAPTER_UNIT = SUBJECT.chapterUnit || "章";
+  const SUBJ_KIND_ORDER = ["简答", "论述", "材料分析", "汉译英"];
   const SUBJ_KINDS = SUBJ_KIND_ORDER.filter((k) => subjective.some((s) => s.kind === k));
   const subjKindText = SUBJ_KINDS.length > 1
     ? SUBJ_KINDS.slice(0, -1).join("、") + "与" + SUBJ_KINDS[SUBJ_KINDS.length - 1]
     : SUBJ_KINDS[0] || "";
-  const SUBJ_KIND_BRIEF = { "简答": "简答", "论述": "论述", "材料分析": "材料" };
+  const SUBJ_KIND_BRIEF = { "简答": "简答", "论述": "论述", "材料分析": "材料", "汉译英": "翻译" };
   const subjKindStat = SUBJ_KINDS.map((k) => SUBJ_KIND_BRIEF[k] + " " + subjective.filter((s) => s.kind === k).length).join(" · ");
 
   /* ---------------- 图标 ---------------- */
@@ -39,6 +43,7 @@
     layers: '<polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 12 12 17 22 12"/><polyline points="2 17 12 22 22 17"/>',
     bulb: '<path d="M9 18h6"/><path d="M10 22h4"/><path d="M12 2a7 7 0 0 0-4 12.7c.6.5 1 1.2 1 2V17h6v-.3c0-.8.4-1.5 1-2A7 7 0 0 0 12 2Z"/>',
     play: '<polygon points="6 3 20 12 6 21 6 3"/>',
+    pause: '<rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/>',
     alert: '<path d="M10.3 3.6 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.6a2 2 0 0 0-3.4 0Z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/>',
     chevronDown: '<polyline points="6 9 12 15 18 9"/>',
     chevronUp: '<polyline points="18 15 12 9 6 15"/>',
@@ -138,8 +143,21 @@
     return ch.short === ch.label ? ch.label : ch.label + " · " + ch.short;
   }
 
+  const TYPE_MAP = {};
+  (SUBJECT.types || []).forEach(function (t) { TYPE_MAP[t.key] = t; });
+
   function typeLabel(type) {
+    if (type === "all") return "全部题型";
+    if (TYPE_MAP[type]) return TYPE_MAP[type].label;
     return type === "single" ? "单选题" : type === "multi" ? "多选题" : "全部题型";
+  }
+
+  function isSingleAnswer(q) {
+    return !!(q && q.answers && q.answers.length === 1);
+  }
+
+  function letterOf(idx) {
+    return "ABCDEFGHIJKLMNO"[idx] || "?";
   }
 
   /* ---------------- 本地存储 ---------------- */
@@ -218,6 +236,10 @@
     subjChapter: null,
     subjStatus: "all",
     expandedSubj: {},
+    scriptOpen: {},
+    showRef: {},
+    transDrafts: {},
+    ttsRate: 1,
     modal: null
   };
 
@@ -287,7 +309,7 @@
   }
 
   function scopeText(cfg) {
-    const ch = (cfg.chapter === null || cfg.chapter === undefined || cfg.chapter === "") ? "全部章节" : chapterLabel(Number(cfg.chapter));
+    const ch = (cfg.chapter === null || cfg.chapter === undefined || cfg.chapter === "") ? "全部" + CHAPTER_WORD : chapterLabel(Number(cfg.chapter));
     return typeLabel(cfg.type) + " · " + ch;
   }
 
@@ -449,7 +471,7 @@
     const cached = session.orders[q.id];
     if (Array.isArray(cached) && cached.length === q.options.length) return cached;
     let order = q.options.map((_, i) => i);
-    if (session.config.shuffleOptions) {
+    if (session.config.shuffleOptions && !q.noShuffle) {
       const pinned = order.filter((i) => /^以上/.test(q.options[i]));
       const movable = order.filter((i) => !/^以上/.test(q.options[i]));
       order = shuffle(movable).concat(pinned);
@@ -489,9 +511,10 @@
   function answerSingle(origIdx) {
     if (!session) return;
     const q = currentQuestion();
-    if (!q || q.type !== "single" || session.results[q.id]) return;
+    if (!q || !isSingleAnswer(q) || session.results[q.id]) return;
     if (origIdx < 0 || origIdx >= q.options.length) return;
-    const correct = origIdx === q.answer;
+    stopTTS();
+    const correct = origIdx === q.answers[0];
     const meta = recordAnswer(q, { kind: "single", chosenIndex: origIdx }, correct);
     session.results[q.id] = { correct: correct, chosenIndex: origIdx, justMastered: meta.justMastered, at: Date.now() };
     saveState();
@@ -532,6 +555,7 @@
 
   function nextQuestion() {
     if (!session) return;
+    stopTTS();
     if (session.index >= session.ids.length - 1) {
       finishSession();
       return;
@@ -543,6 +567,7 @@
 
   function prevQuestion() {
     if (!session || session.index <= 0) return;
+    stopTTS();
     session.index--;
     saveState();
     render();
@@ -550,6 +575,7 @@
 
   function finishSession() {
     if (!session) return;
+    stopTTS();
     const total = session.ids.length;
     let correct = 0, wrong = 0, skipped = 0;
     const wrongIds = [];
@@ -638,6 +664,20 @@
   function toggleSubjMastered(id) {
     const s = subjById[id];
     if (!s) return;
+    if (IS_EN) {
+      const cur = state.subjective[id] || {};
+      if (cur.mastered) {
+        cur.mastered = false;
+        state.subjective[id] = cur;
+        showToast("已移回待练习");
+      } else {
+        state.subjective[id] = Object.assign({}, cur, { mastered: true, at: Date.now() });
+        showToast("已标记为掌握", "success");
+      }
+      saveState();
+      render({ keepScroll: true });
+      return;
+    }
     if (isSubjMastered(id)) {
       delete state.subjective[id];
       showToast("已移回待背诵");
@@ -703,7 +743,7 @@
           '<div class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title">' +
             '<div class="modal-icon gold">' + icon("layers", 22) + "</div>" +
             '<h3 id="modal-title">切换科目</h3>' +
-            "<p>两门课的进度、错题本和背诵记录分别保存在当前浏览器，切换不会互相覆盖。</p>" +
+            "<p>各门课的进度、错题本和翻译/背诵记录分别保存在当前浏览器，切换不会互相覆盖。</p>" +
             '<div class="subject-pick-list">' +
               SUBJECT_IDS.map(function (id) {
                 const b = BUNDLES[id];
@@ -796,7 +836,7 @@
     return [
       { key: "home", href: "#/home", iconName: "grid", label: "总览" },
       { key: "practice", href: "#/practice", iconName: "edit", label: "刷题" },
-      { key: "subjective", href: "#/subjective", iconName: "clipboard", label: "主观题" },
+      { key: "subjective", href: "#/subjective", iconName: "clipboard", label: SUBJECT.subjectiveNav || "主观题" },
       { key: "wrong", href: "#/wrong", iconName: "book", label: "错题本", badge: stats.pending }
     ];
   }
@@ -807,6 +847,7 @@
   }
 
   function subjectCountText(b) {
+    if (b.countText) return b.countText;
     return b.questions.length + " 客观 · " + b.subjective.length + " 主观";
   }
 
@@ -827,7 +868,7 @@
       const b = BUNDLES[id];
       const active = id === SUBJECT.id;
       return '<a class="mobile-subject-item' + (active ? " active" : "") + '" href="?s=' + id + '#/home"' + (active ? ' aria-current="true"' : "") + ">" +
-        '<span class="mark">' + escapeHtml(b.mark) + "</span>" + escapeHtml(b.course) + "</a>";
+        '<span class="mark">' + escapeHtml(b.mark) + "</span>" + escapeHtml(b.shortCourse || b.course) + "</a>";
     }).join("") + "</div>";
   }
 
@@ -851,7 +892,7 @@
         "<p>进度自动保存在<br>当前浏览器</p>" +
         "<span>" + (storageAvailable ? "仅本机可见，不上传云端" : "本地存储不可用，刷新后进度会丢失") + "</span>" +
       "</div>" +
-      '<div class="sidebar-foot">' + TOTAL + " 客观题 · " + SUBJ_TOTAL + " 主观题</div>" +
+      '<div class="sidebar-foot">' + (SUBJECT.footText || (TOTAL + " 客观题 · " + SUBJ_TOTAL + " 主观题")) + "</div>" +
     "</aside>";
   }
 
@@ -899,14 +940,17 @@
       const singleN = list.filter((q) => q.type === "single").length;
       const multiN = list.filter((q) => q.type === "multi").length;
       const subjN = subjective.filter((s) => s.chapter === ch.id).length;
+      const breakdown = IS_EN
+        ? SUBJECT.types.map(function (t) { return t.short + " " + list.filter((q) => q.type === t.key).length; }).join(" · ") + " · 翻译 " + subjN
+        : "单选 " + singleN + " · 多选 " + multiN + " · 主观 " + subjN;
       const p = list.length ? Math.round((mastered / list.length) * 100) : 0;
       const no = ch.no;
       return '<div class="chapter-row' + (p === 100 ? " done" : "") + '">' +
         '<span class="chapter-no">' + no + "</span>" +
-        '<div class="chapter-name"><strong>' + escapeHtml(ch.name) + "</strong><span>单选 " + singleN + " · 多选 " + multiN + " · 主观 " + subjN + "</span></div>" +
+        '<div class="chapter-name"><strong>' + escapeHtml(ch.name) + "</strong><span>" + escapeHtml(breakdown) + "</span></div>" +
         '<div class="chapter-progress"><div class="chapter-bar"><i style="width:' + p + '%"></i></div><span class="chapter-progress-text">已掌握 ' + mastered + " / " + list.length + "</span></div>" +
         '<span class="chapter-pct">' + p + "%</span>" +
-        '<button type="button" class="chapter-btn" data-action="practice-chapter" data-chapter="' + ch.id + '">练本章</button>' +
+        '<button type="button" class="chapter-btn" data-action="practice-chapter" data-chapter="' + ch.id + '">练本' + CHAPTER_ONE + "</button>" +
       "</div>";
     }).join("");
 
@@ -951,7 +995,9 @@
         '<div class="hero-copy">' +
           '<span class="hero-tag">' + icon("book") + " " + SUBJECT.heroTag + "</span>" +
           "<h2>" + SUBJECT.heroTitle + "</h2>" +
-          '<p class="hero-desc">' + TOTAL + ' 道客观题（单选 ' + meta.singleCount + ' · 多选 ' + meta.multiCount + '）与 ' + SUBJ_TOTAL + ' 道主观题，' + escapeHtml(SUBJECT.heroDesc) + '顺序打基础，随机查漏补缺，答错的题自动收进错题本。</p>' +
+          '<p class="hero-desc">' + (IS_EN
+            ? TOTAL + ' 道客观题（' + escapeHtml(meta.typeSummary) + '）与 ' + SUBJ_TOTAL + ' 句汉译英，' + escapeHtml(SUBJECT.heroDesc) + '顺序打基础，随机查漏补缺，答错的题自动收进错题本。'
+            : TOTAL + ' 道客观题（单选 ' + meta.singleCount + ' · 多选 ' + meta.multiCount + '）与 ' + SUBJ_TOTAL + ' 道主观题，' + escapeHtml(SUBJECT.heroDesc) + '顺序打基础，随机查漏补缺，答错的题自动收进错题本。') + '</p>' +
           '<div class="hero-actions">' +
             (resume
               ? '<button type="button" class="btn btn-accent" data-action="resume">继续上次练习' + icon("arrowRight") + "</button>"
@@ -964,14 +1010,15 @@
           '<span class="floating-code code-a">' + escapeHtml(SUBJECT.quotes[0]) + "</span>" +
           '<div class="ring-wrap">' +
             '<svg viewBox="0 0 120 120" aria-hidden="true"><circle class="ring-track" cx="60" cy="60" r="54" fill="none" stroke-width="9"/><circle class="ring-progress" cx="60" cy="60" r="54" fill="none" stroke-width="9" stroke-dasharray="' + c.toFixed(2) + '" stroke-dashoffset="' + offset.toFixed(2) + '"/></svg>' +
-            '<div class="ring-center"><strong>' + stats.mastered + "</strong><span>/ " + TOTAL + " 客观题已掌握</span></div>" +
+            '<div class="ring-center"><strong>' + stats.mastered + "</strong><span>/ " + TOTAL + " " + (SUBJECT.objectiveShort || "客观题") + "已掌握</span></div>" +
           "</div>" +
           '<span class="floating-code code-b">' + escapeHtml(SUBJECT.quotes[1]) + "</span>" +
         "</div>" +
       "</section>" +
+      (IS_EN && SUBJECT.examNote ? '<div class="exam-strip">' + icon("bulb", 15) + "<span>" + escapeHtml(SUBJECT.examNote) + "</span></div>" : "") +
 
       '<section class="stat-grid">' +
-        '<div class="stat-card accent"><div class="stat-top"><span>已练题目</span><span class="stat-icon">' + icon("edit") + "</span></div><strong>" + stats.seen + "<small>/ " + TOTAL + '</small></strong><span class="stat-foot">覆盖 ' + Math.round((stats.seen / TOTAL) * 100) + "% 客观题</span></div>" +
+        '<div class="stat-card accent"><div class="stat-top"><span>已练题目</span><span class="stat-icon">' + icon("edit") + "</span></div><strong>" + stats.seen + "<small>/ " + TOTAL + '</small></strong><span class="stat-foot">覆盖 ' + Math.round((stats.seen / TOTAL) * 100) + "% " + (SUBJECT.objectiveShort || "客观题") + "</span></div>" +
         '<div class="stat-card green"><div class="stat-top"><span>正确率</span><span class="stat-icon">' + icon("target") + "</span></div><strong>" + stats.accuracy + '<small>%</small></strong><span class="stat-foot">累计作答 ' + stats.attempts + " 次</span></div>" +
         '<div class="stat-card red"><div class="stat-top"><span>待复习错题</span><span class="stat-icon">' + icon("alert") + "</span></div><strong>" + stats.pending + '<small>道</small></strong><span class="stat-foot">错题本共 ' + stats.wrongTotal + " 道</span></div>" +
         '<div class="stat-card gold"><div class="stat-top"><span>今日已练</span><span class="stat-icon">' + icon("flame") + "</span></div><strong>" + stats.todayCount + '<small>题</small></strong><span class="stat-foot">连续学习 ' + stats.streak + " 天</span></div>" +
@@ -979,15 +1026,15 @@
 
       '<div class="dash-grid">' +
         '<section class="panel chapter-panel">' +
-          '<div class="panel-head"><div><h3>章节掌握</h3><p>按章节查看客观题掌握情况，点击「练本章」进入专项练习</p></div><a class="link-btn" href="#/practice">更多练习设置' + icon("arrowRight") + "</a></div>" +
+          '<div class="panel-head"><div><h3>' + CHAPTER_WORD + '掌握</h3><p>按' + CHAPTER_WORD + '查看客观题掌握情况，点击「练本' + CHAPTER_ONE + '」进入专项练习</p></div><a class="link-btn" href="#/practice">更多练习设置' + icon("arrowRight") + "</a></div>" +
           '<div class="chapter-list">' + chapterRows + "</div>" +
         "</section>" +
         '<div class="dash-side">' +
           '<section class="panel subj-progress-panel">' +
-            '<div class="panel-head"><h3>主观题背诵</h3><a class="link-btn" href="#/subjective">去背诵' + icon("arrowRight") + "</a></div>" +
+            '<div class="panel-head"><h3>' + (SUBJECT.subjectiveName || "主观题背诵") + '</h3><a class="link-btn" href="#/subjective">' + (IS_EN ? "去翻译" : "去背诵") + icon("arrowRight") + "</a></div>" +
             '<div class="subj-progress-bar"><i style="width:' + subjPct + '%"></i></div>' +
-            '<p class="subj-progress-text"><span>已掌握 <strong>' + subjStats.mastered + "</strong> / " + SUBJ_TOTAL + " 道</span><span>" + subjStats.pending + " 道待背诵</span></p>" +
-            '<a class="btn btn-ghost btn-sm" href="#/subjective">' + icon("clipboard") + " " + SUBJ_KINDS.join(" · ") + "</a>" +
+            '<p class="subj-progress-text"><span>已掌握 <strong>' + subjStats.mastered + "</strong> / " + SUBJ_TOTAL + " " + (IS_EN ? "句" : "道") + "</span><span>" + subjStats.pending + (IS_EN ? " 句待练习" : " 道待背诵") + "</span></p>" +
+            '<a class="btn btn-ghost btn-sm" href="#/subjective">' + icon("clipboard") + " " + (IS_EN ? "汉译英 · 翻译比对" : SUBJ_KINDS.join(" · ")) + "</a>" +
           "</section>" +
           '<section class="panel activity-panel">' +
             '<div class="panel-head"><h3>近 7 天</h3><span class="muted">共答 ' + sum7 + " 题</span></div>" +
@@ -1016,11 +1063,19 @@
     else countLabel = "按顺序取前 " + cfg.count + " 题";
 
     const modeName = cfg.mode === "random" ? "随机练习" : "顺序练习";
-    const chapterText = (cfg.chapter === null || cfg.chapter === undefined) ? "全部章节" : chapterLabel(Number(cfg.chapter));
+    const chapterText = (cfg.chapter === null || cfg.chapter === undefined) ? "全部" + CHAPTER_WORD : chapterLabel(Number(cfg.chapter));
     const optLabel = cfg.shuffleOptions ? "选项乱序" : "选项保持原顺序";
 
-    const chapterOptions = '<option value="all"' + (cfg.chapter === null ? " selected" : "") + ">全部章节（" + chapters.length + " 章）</option>" +
+    const chapterOptions = '<option value="all"' + (cfg.chapter === null ? " selected" : "") + ">全部" + CHAPTER_WORD + "（" + chapters.length + " " + CHAPTER_UNIT + "）</option>" +
       chapters.map((ch) => '<option value="' + ch.id + '"' + (cfg.chapter === ch.id ? " selected" : "") + ">" + escapeHtml(ch.label + " · " + ch.name) + "</option>").join("");
+    const typeOptions = [{ key: "all", label: "全部", count: TOTAL }].concat(
+      SUBJECT.types
+        ? SUBJECT.types.map(function (t) { return { key: t.key, label: t.short || t.label, count: t.count }; })
+        : [{ key: "single", label: "单选题", count: meta.singleCount }, { key: "multi", label: "多选题", count: meta.multiCount }]
+    );
+    const typeButtons = typeOptions.map(function (t) {
+      return '<button type="button" class="' + (cfg.type === t.key ? "active" : "") + '" data-action="set-type" data-type="' + t.key + '">' + escapeHtml(t.label) + " <em>" + t.count + "</em></button>";
+    }).join("");
 
     return (
       '<header class="page-head">' +
@@ -1046,15 +1101,11 @@
             '<h3 class="section-title"><span class="step-no">02</span>题目范围</h3>' +
             '<div class="form-row">' +
               '<label>题型</label>' +
-              '<div class="segmented">' +
-                '<button type="button" class="' + (cfg.type === "all" ? "active" : "") + '" data-action="set-type" data-type="all">全部 <em>' + TOTAL + "</em></button>" +
-                '<button type="button" class="' + (cfg.type === "single" ? "active" : "") + '" data-action="set-type" data-type="single">单选题 <em>' + meta.singleCount + "</em></button>" +
-                '<button type="button" class="' + (cfg.type === "multi" ? "active" : "") + '" data-action="set-type" data-type="multi">多选题 <em>' + meta.multiCount + "</em></button>" +
-              "</div>" +
+              '<div class="segmented">' + typeButtons + "</div>" +
             "</div>" +
             '<div class="form-row">' +
-              '<label for="chapter-select">章节</label>' +
-              '<div class="select-wrap"><select id="chapter-select" aria-label="选择章节">' + chapterOptions + "</select>" + icon("chevronDown", 16) + "</div>" +
+              '<label for="chapter-select">' + CHAPTER_WORD + '</label>' +
+              '<div class="select-wrap"><select id="chapter-select" aria-label="选择' + CHAPTER_WORD + '">' + chapterOptions + "</select>" + icon("chevronDown", 16) + "</div>" +
             "</div>" +
             '<div class="form-row">' +
               '<label>题量<span class="label-note">当前范围内共 ' + available + " 题</span></label>" +
@@ -1067,7 +1118,7 @@
               '<p class="hint">随机模式会从符合条件的题目中抽取；题量超过可用题数时，自动取全部可用题目。</p>' +
             "</div>" +
             '<div class="form-row switch-row">' +
-              '<div><label>打乱选项顺序</label><p class="hint">单选题与多选题的选项顺序随机变化，避免死记选项字母。</p></div>' +
+              '<div><label>打乱选项顺序</label><p class="hint">' + escapeHtml(SUBJECT.shuffleHint || "单选题与多选题的选项顺序随机变化，避免死记选项字母。") + "</p></div>" +
               '<button type="button" class="switch' + (cfg.shuffleOptions ? " on" : "") + '" role="switch" aria-checked="' + (!!cfg.shuffleOptions) + '" aria-label="打乱选项顺序" data-action="toggle-shuffle"><span></span></button>' +
             "</div>" +
           "</section>" +
@@ -1078,26 +1129,207 @@
             "<h3>" + modeName + "</h3>" +
             '<ul class="summary-list">' +
               "<li><span>题型</span><strong>" + typeLabel(cfg.type) + "</strong></li>" +
-              "<li><span>章节</span><strong>" + escapeHtml(chapterText) + "</strong></li>" +
+              "<li><span>" + CHAPTER_WORD + "</span><strong>" + escapeHtml(chapterText) + "</strong></li>" +
               "<li><span>题量</span><strong>" + countLabel + "</strong></li>" +
               "<li><span>选项</span><strong>" + optLabel + "</strong></li>" +
             "</ul>" +
             (available
               ? '<button type="button" class="btn btn-primary btn-block" data-action="start-session">' + icon("play") + " 开始练习</button>"
               : '<div class="start-empty">这个章节暂时没有所选题型的题目，换一个题型或章节试试。</div><button type="button" class="btn btn-primary btn-block" disabled>' + icon("play") + " 开始练习</button>") +
-            '<p class="hint center">单选 A–D 直接作答；多选 A–D 勾选后 Enter 提交</p>' +
+            '<p class="hint center">' + escapeHtml(SUBJECT.practiceHint || "单选 A–D 直接作答；多选 A–D 勾选后 Enter 提交") + "</p>" +
           "</div>" +
         "</aside>" +
       "</div>"
     );
   }
 
+  /* ---------------- 听力播放（浏览器语音合成） ---------------- */
+  const tts = { qid: null, playing: false, paused: false, token: 0 };
+  const TTS_RATES = [0.85, 1, 1.15];
+
+  function ttsSupported() {
+    return typeof window !== "undefined" && "speechSynthesis" in window && typeof SpeechSynthesisUtterance !== "undefined";
+  }
+
+  function getEnglishVoices() {
+    if (!ttsSupported()) return [];
+    const voices = window.speechSynthesis.getVoices().filter(function (v) { return /^en/i.test(v.lang); });
+    const preferred = voices.filter(function (v) { return /US|United States|GB|UK/i.test(v.lang); });
+    return preferred.length ? preferred : voices;
+  }
+
+  function setAudioState(panel, state) {
+    panel.classList.toggle("playing", state === "playing");
+    panel.classList.toggle("paused", state === "paused");
+    const btn = panel.querySelector(".audio-play");
+    if (btn) btn.innerHTML = icon(state === "playing" ? "pause" : "play", 20);
+    const st = panel.querySelector(".audio-status");
+    if (st) {
+      st.textContent = state === "playing"
+        ? "正在播放…"
+        : state === "paused"
+          ? "已暂停，点击继续"
+          : (ttsSupported() ? "点击播放，可重听" : "当前浏览器不支持语音播放，可展开原文");
+    }
+  }
+
+  function syncAudioUI() {
+    document.querySelectorAll(".audio-panel").forEach(function (panel) {
+      const qid = panel.getAttribute("data-audio-qid");
+      if (tts.qid === qid && tts.playing) setAudioState(panel, tts.paused ? "paused" : "playing");
+      else setAudioState(panel, "idle");
+    });
+  }
+
+  function stopTTS() {
+    tts.token++;
+    tts.qid = null;
+    tts.playing = false;
+    tts.paused = false;
+    if (ttsSupported()) window.speechSynthesis.cancel();
+    syncAudioUI();
+  }
+
+  function playAudio(qid) {
+    if (!ttsSupported()) {
+      showToast("当前浏览器不支持语音播放，请点击「显示原文」", "warn");
+      return;
+    }
+    const q = byId[qid];
+    const audio = q && q.audioId && SUBJECT.audios ? SUBJECT.audios[q.audioId] : null;
+    if (!audio) return;
+    const synth = window.speechSynthesis;
+    if (tts.qid === qid && tts.playing) {
+      if (!tts.paused) { synth.pause(); tts.paused = true; }
+      else { synth.resume(); tts.paused = false; }
+      syncAudioUI();
+      return;
+    }
+    const token = ++tts.token;
+    synth.cancel();
+    tts.qid = qid;
+    tts.playing = true;
+    tts.paused = false;
+    syncAudioUI();
+    const voices = getEnglishVoices();
+    let i = 0;
+    const speakNext = function () {
+      if (token !== tts.token) return;
+      if (i >= audio.lines.length) {
+        tts.qid = null;
+        tts.playing = false;
+        tts.paused = false;
+        syncAudioUI();
+        return;
+      }
+      const line = audio.lines[i++];
+      const u = new SpeechSynthesisUtterance(line.text);
+      u.lang = "en-US";
+      u.rate = ui.ttsRate || 1;
+      if (voices.length) {
+        let v = voices[0];
+        if (line.who === "W" && voices.length > 1) v = voices[1];
+        else if (line.who === "M") v = voices[0];
+        u.voice = v;
+      }
+      if (line.who === "W") u.pitch = 1.12;
+      else if (line.who === "M") u.pitch = 0.92;
+      u.onend = function () { if (token === tts.token) speakNext(); };
+      u.onerror = function () {
+        if (token === tts.token) {
+          tts.qid = null;
+          tts.playing = false;
+          tts.paused = false;
+          syncAudioUI();
+        }
+      };
+      synth.speak(u);
+    };
+    speakNext();
+  }
+
+  function replayAudio(qid) {
+    if (!ttsSupported()) {
+      showToast("当前浏览器不支持语音播放，请点击「显示原文」", "warn");
+      return;
+    }
+    window.speechSynthesis.cancel();
+    tts.token++;
+    tts.qid = null;
+    tts.playing = false;
+    tts.paused = false;
+    playAudio(qid);
+  }
+
+  function cycleTtsRate() {
+    const idx = TTS_RATES.indexOf(ui.ttsRate || 1);
+    ui.ttsRate = TTS_RATES[(idx + 1) % TTS_RATES.length];
+    const wasPlaying = tts.qid && tts.playing ? tts.qid : null;
+    if (wasPlaying) replayAudio(wasPlaying);
+    render({ keepScroll: true });
+    showToast("语速已调为 " + ui.ttsRate + "×");
+  }
+
+  function toggleScript(qid) {
+    if (ui.scriptOpen[qid]) delete ui.scriptOpen[qid];
+    else ui.scriptOpen[qid] = true;
+    render({ keepScroll: true });
+  }
+
+  function renderAudioPanel(q, audio, opts) {
+    opts = opts || {};
+    const showScript = opts.forceScript || !!ui.scriptOpen[q.id];
+    const supported = ttsSupported();
+    const lines = audio.lines.map(function (l) {
+      if (l.who === "N") return '<p class="script-line narrator">' + escapeHtml(l.text) + "</p>";
+      return '<p class="script-line"><span class="script-who">' + (l.who === "W" ? "W" : "M") + "</span>" + escapeHtml(l.text) + "</p>";
+    }).join("");
+    return '<section class="audio-panel" data-audio-qid="' + q.id + '">' +
+      '<div class="audio-main">' +
+        '<button type="button" class="audio-play" data-action="tts-play" data-qid="' + q.id + '" aria-label="播放听力">' + icon("play", 20) + "</button>" +
+        '<div class="audio-info"><strong>' + escapeHtml(audio.kind) + " · " + escapeHtml(audio.title) + '</strong><span class="audio-status">' + (supported ? "点击播放，可重听" : "当前浏览器不支持语音播放，可展开原文") + "</span></div>" +
+        '<div class="audio-tools">' +
+          '<button type="button" class="btn btn-sm btn-ghost" data-action="tts-replay" data-qid="' + q.id + '">' + icon("rotate", 14) + " 重听</button>" +
+          '<button type="button" class="btn btn-sm btn-ghost" data-action="tts-speed" data-qid="' + q.id + '">' + icon("spark", 14) + " 语速 " + (ui.ttsRate || 1) + "×</button>" +
+          (opts.forceScript ? "" : '<button type="button" class="btn btn-sm btn-ghost" data-action="toggle-script" data-qid="' + q.id + '">' + icon(showScript ? "eyeOff" : "eye", 14) + (showScript ? " 隐藏原文" : " 显示原文") + "</button>") +
+        "</div>" +
+      "</div>" +
+      (showScript ? '<div class="audio-script"><span class="audio-script-label">' + icon("book", 13) + " 听力原文</span>" + lines + "</div>" : "") +
+    "</section>";
+  }
+
+  function renderPassage(passage) {
+    return '<section class="passage-panel" aria-label="阅读材料">' +
+      '<div class="passage-head"><span class="passage-label">' + icon("book", 14) + ' 阅读材料</span><h3>' + escapeHtml(passage.title) + "</h3></div>" +
+      passage.paragraphs.map(function (p) { return "<p>" + escapeHtml(p) + "</p>"; }).join("") +
+    "</section>";
+  }
+
+  function renderClozePassage(q, cloze, result) {
+    const correctWord = cloze.bank[q.answers[0]];
+    const body = cloze.paragraphs.map(function (para) {
+      const filled = escapeHtml(para).replace(/\{\{(\d+)\}\}/g, function (m, n) {
+        const num = Number(n);
+        if (num === q.blankNo) {
+          if (result) return '<span class="cloze-blank filled correct">' + escapeHtml(correctWord) + "</span>";
+          return '<span class="cloze-blank current">' + num + "</span>";
+        }
+        return '<span class="cloze-blank">' + num + "</span>";
+      });
+      return "<p>" + filled + "</p>";
+    }).join("");
+    return '<section class="passage-panel cloze-panel" aria-label="选词填空短文">' +
+      '<div class="passage-head"><span class="passage-label">' + icon("edit", 14) + " 选词填空 · " + escapeHtml(cloze.title) + '</span><span class="cloze-progress">第 ' + q.blankNo + " / 10 空</span></div>" +
+      body +
+    "</section>";
+  }
+
   /* ---------------- 渲染：答题 ---------------- */
   function renderChoiceOptions(q, order, result) {
     const isMulti = q.type === "multi";
     const draft = session && session.drafts && Array.isArray(session.drafts[q.id]) ? session.drafts[q.id] : [];
-    return '<div class="options' + (isMulti ? " multi" : "") + '" role="group" aria-label="选项">' + order.map((origIdx, pos) => {
-      const letter = "ABCD"[pos];
+    return '<div class="options' + (isMulti ? " multi" : "") + (q.type === "cloze" ? " bank" : "") + '" role="group" aria-label="选项">' + order.map((origIdx, pos) => {
+      const letter = letterOf(pos);
       const isCorrect = q.answers.indexOf(origIdx) >= 0;
       let cls = "";
       let mark = "";
@@ -1124,8 +1356,11 @@
   }
 
   function answerText(q) {
-    if (q.type === "single") return "正确答案：" + "ABCD"[q.answer] + ". " + q.options[q.answer];
-    return "正确答案：" + q.answers.map((i) => "ABCD"[i]).join("、");
+    if (isSingleAnswer(q)) {
+      const idx = q.answers[0];
+      return "正确答案：" + letterOf(idx) + ". " + q.options[idx];
+    }
+    return "正确答案：" + q.answers.map((i) => letterOf(i)).join("、");
   }
 
   function renderFeedback(q, result, order) {
@@ -1133,21 +1368,22 @@
     let title = correct ? "回答正确" : "答错了，已收进错题本";
     if (correct && result.justMastered) title = "答对了，这道错题已掌握";
     let answerLine = "";
-    if (q.type === "single") {
-      const letter = "ABCD"[order.indexOf(q.answer)];
-      answerLine = "正确答案：<strong class=\"ans-strong\">" + letter + ". " + escapeHtml(q.options[q.answer]) + "</strong>";
+    if (isSingleAnswer(q)) {
+      const ansIdx = q.answers[0];
+      const letter = letterOf(order.indexOf(ansIdx));
+      answerLine = "正确答案：<strong class=\"ans-strong\">" + letter + ". " + escapeHtml(q.options[ansIdx]) + "</strong>";
     } else {
-      const letters = q.answers.map((i) => "ABCD"[order.indexOf(i)]).sort().join("、");
+      const letters = q.answers.map((i) => letterOf(order.indexOf(i))).sort().join("、");
       answerLine = "正确答案：<strong class=\"ans-strong\">" + letters + "</strong>";
     }
 
     let extra = "";
     if (!correct) {
-      if (q.type === "single") {
+      if (isSingleAnswer(q)) {
         const chosenPos = order.indexOf(result.chosenIndex);
-        extra = '<p class="your-answer">你的选择：' + "ABCD"[chosenPos] + ". " + escapeHtml(q.options[result.chosenIndex]) + "</p>";
+        extra = '<p class="your-answer">你的选择：' + letterOf(chosenPos) + ". " + escapeHtml(q.options[result.chosenIndex]) + "</p>";
       } else {
-        const chosen = (result.chosen || []).map((i) => "ABCD"[order.indexOf(i)]).sort().join("、");
+        const chosen = (result.chosen || []).map((i) => letterOf(order.indexOf(i))).sort().join("、");
         extra = '<p class="your-answer">你的选择：' + (chosen || "（未选）") + "</p>";
       }
     }
@@ -1177,6 +1413,9 @@
     const wrongN = answeredList.length - correctN;
     const isMulti = q.type === "multi";
     const draft = session.drafts && Array.isArray(session.drafts[q.id]) ? session.drafts[q.id] : [];
+    const audio = q.audioId && SUBJECT.audios ? SUBJECT.audios[q.audioId] : null;
+    const passage = q.type === "reading" && q.passageId && SUBJECT.passages ? SUBJECT.passages[q.passageId] : null;
+    const cloze = q.type === "cloze" && q.passageId && SUBJECT.cloze ? SUBJECT.cloze[q.passageId] : null;
 
     let modeHint = "按顺序作答";
     if (session.config.mode === "random") modeHint = "题目已乱序";
@@ -1184,7 +1423,7 @@
     else if (session.config.mode === "single") modeHint = "单题巩固";
     else if (session.config.shuffleOptions) modeHint = "选项已乱序";
 
-    const optNote = session.config.shuffleOptions ? "选项乱序" : "选项原序";
+    const optNote = q.type === "cloze" ? "词库固定" : (session.config.shuffleOptions ? "选项乱序" : "选项原序");
     const scope = scopeText(session.config) + " · " + optNote;
 
     let nextLabel = "跳过本题";
@@ -1192,8 +1431,9 @@
     else if (session.index === total - 1) nextLabel = "查看结果";
 
     let hint = "";
-    if (q.type === "single") hint = answered ? "Enter 继续" : "快捷键 A–D / 1–4";
-    else hint = answered ? "Enter 继续" : "A–D 多选，Enter 提交";
+    if (q.type === "cloze") hint = answered ? "Enter 继续" : "快捷键 A–O / 1–9";
+    else if (isMulti) hint = answered ? "Enter 继续" : "A–D 多选，Enter 提交";
+    else hint = answered ? "Enter 继续" : "快捷键 A–D / 1–4";
 
     const masteredBadge = answered && result.correct && rec && rec.inWrongBook && rec.wrongMastered
       ? '<span class="badge badge-mastered">' + icon("check", 12) + " 错题已掌握</span>"
@@ -1206,9 +1446,16 @@
         "</div>"
       : "";
 
-    const answerHint = answered
-      ? ""
-      : '<div class="answer-hint">' + icon("target", 14) + (isMulti ? "多选题：选出所有正确选项后点击「提交答案」" : "点击选项即可作答，作答后显示解析") + "</div>";
+    const hintText = isMulti
+      ? "多选题：选出所有正确选项后点击「提交答案」"
+      : q.type === "cloze"
+        ? "选词填空：从词库中选出最恰当的词填入空格，点击即作答"
+        : q.type === "listening"
+          ? "听力：先播放音频（可重听、调语速），再点击选项作答"
+          : q.type === "reading"
+            ? "阅读理解：阅读短文后点击选项作答"
+            : "点击选项即可作答，作答后显示解析";
+    const answerHint = answered ? "" : '<div class="answer-hint">' + icon("target", 14) + hintText + "</div>";
 
     return '<div class="quiz-wrap">' +
       '<header class="quiz-top">' +
@@ -1228,8 +1475,11 @@
           '<span class="badge badge-type ' + q.type + '">' + q.typeLabel + "</span>" +
           '<span class="badge badge-chapter">' + escapeHtml(chapterBadge(q.chapter)) + "</span>" +
           masteredBadge +
-          '<span class="q-index">原题 ' + q.number + "</span>" +
+          '<span class="q-index">' + (IS_EN ? "Q" + q.number : "原题 " + q.number) + "</span>" +
         "</div>" +
+        (audio ? renderAudioPanel(q, audio) : "") +
+        (cloze ? renderClozePassage(q, cloze, result) : "") +
+        (passage ? renderPassage(passage) : "") +
         '<div class="q-stem">' + formatInline(q.stem) + "</div>" +
         renderChoiceOptions(q, order, result) +
         multiSubmit +
@@ -1249,12 +1499,12 @@
     if (ans.kind === "single") {
       const idx = ans.chosenIndex;
       if (idx == null || !q.options[idx]) return "—";
-      return "ABCD"[idx] + ". " + truncate(q.options[idx], 42);
+      return (q.type === "cloze" ? "" : letterOf(idx) + ". ") + truncate(q.options[idx], 42);
     }
     if (ans.kind === "multi") {
       const chosen = (ans.chosen || []).slice().sort((a, b) => a - b);
       if (!chosen.length) return "—";
-      return chosen.map((i) => "ABCD"[i]).join("、");
+      return chosen.map((i) => letterOf(i)).join("、");
     }
     return "—";
   }
@@ -1262,15 +1512,21 @@
   function renderWrongDetail(q, rec) {
     const ans = rec.lastAnswer;
     const chosen = ans ? (ans.kind === "single" ? [ans.chosenIndex] : ans.kind === "multi" ? (ans.chosen || []) : []) : [];
-    const optionsHtml = '<div class="options' + (q.type === "multi" ? " multi" : "") + '">' + q.options.map((text, idx) => {
+    const audio = q.audioId && SUBJECT.audios ? SUBJECT.audios[q.audioId] : null;
+    const passage = q.type === "reading" && q.passageId && SUBJECT.passages ? SUBJECT.passages[q.passageId] : null;
+    const cloze = q.type === "cloze" && q.passageId && SUBJECT.cloze ? SUBJECT.cloze[q.passageId] : null;
+    const optionsHtml = '<div class="options' + (q.type === "multi" ? " multi" : "") + (q.type === "cloze" ? " bank" : "") + '">' + q.options.map((text, idx) => {
       const isCorrect = q.answers.indexOf(idx) >= 0;
       const isUserWrong = chosen.indexOf(idx) >= 0 && !isCorrect;
       const cls = isCorrect ? " correct" : isUserWrong ? " wrong" : " dim";
       const mark = isCorrect ? icon("check", 14) : isUserWrong ? icon("x", 14) : "";
-      return '<div class="option' + cls + '"><span class="option-letter">' + "ABCD"[idx] + '</span><span class="option-text">' + escapeHtml(text) + '</span><span class="option-mark">' + mark + "</span></div>";
+      return '<div class="option' + cls + '"><span class="option-letter">' + letterOf(idx) + '</span><span class="option-text">' + escapeHtml(text) + '</span><span class="option-mark">' + mark + "</span></div>";
     }).join("") + "</div>";
     const userAnswer = formatUserAnswer(q, ans);
     return '<div class="wrong-detail">' +
+      (audio ? renderAudioPanel(q, audio, { forceScript: true }) : "") +
+      (passage ? renderPassage(passage) : "") +
+      (cloze ? renderClozePassage(q, cloze, { chosenIndex: ans && ans.kind === "single" ? ans.chosenIndex : null }) : "") +
       '<div class="q-stem">' + formatInline(q.stem) + "</div>" +
       optionsHtml +
       '<div class="detail-answer"><strong>你的上次作答：</strong>' + escapeHtml(userAnswer) + "</div>" +
@@ -1291,7 +1547,7 @@
         badge +
         '<span class="wrong-count">错 ' + rec.wrongCount + " 次</span>" +
       "</div>" +
-      '<h3 class="wrong-stem">' + escapeHtml(truncate(q.stem, 130)) + "</h3>" +
+      '<h3 class="wrong-stem">' + escapeHtml(q.type === "cloze" && SUBJECT.cloze && SUBJECT.cloze[q.passageId] ? SUBJECT.cloze[q.passageId].title + " · 第 " + q.blankNo + " 空" : truncate(q.stem, 130)) + "</h3>" +
       '<div class="wrong-meta-line"><span>最近作答：' + formatDateTime(rec.lastAt) + "</span><span>你的答案：<b>" + escapeHtml(formatUserAnswer(q, rec.lastAnswer)) + "</b></span></div>" +
       '<div class="wrong-actions">' +
         '<button type="button" class="btn btn-sm btn-primary-soft" data-action="practice-one" data-qid="' + q.id + '">' + icon("play", 14) + " 练这题</button>" +
@@ -1366,8 +1622,12 @@
         "</div>" +
         '<div class="chips" aria-label="按题型筛选">' +
           '<button type="button" class="chip' + (ui.wrongType === "all" ? " active" : "") + '" data-action="set-wrong-type" data-type="all">全部题型</button>' +
-          '<button type="button" class="chip' + (ui.wrongType === "single" ? " active" : "") + '" data-action="set-wrong-type" data-type="single">单选题</button>' +
-          '<button type="button" class="chip' + (ui.wrongType === "multi" ? " active" : "") + '" data-action="set-wrong-type" data-type="multi">多选题</button>' +
+          (SUBJECT.types
+            ? SUBJECT.types.map(function (t) {
+                return '<button type="button" class="chip' + (ui.wrongType === t.key ? " active" : "") + '" data-action="set-wrong-type" data-type="' + t.key + '">' + escapeHtml(t.label) + "</button>";
+              }).join("")
+            : '<button type="button" class="chip' + (ui.wrongType === "single" ? " active" : "") + '" data-action="set-wrong-type" data-type="single">单选题</button>' +
+              '<button type="button" class="chip' + (ui.wrongType === "multi" ? " active" : "") + '" data-action="set-wrong-type" data-type="multi">多选题</button>') +
         "</div>" +
       "</div>" +
       (shown.length
@@ -1378,7 +1638,7 @@
 
   /* ---------------- 渲染：主观题 ---------------- */
   function subjKindClass(kind) {
-    return kind === "简答" ? "jd" : kind === "论述" ? "ld" : "cl";
+    return kind === "简答" ? "jd" : kind === "论述" ? "ld" : kind === "汉译英" ? "hy" : "cl";
   }
 
   function subjHeadline(s) {
@@ -1435,6 +1695,7 @@
   }
 
   function renderSubjective() {
+    if (IS_EN) return renderTranslationPage();
     const stats = getSubjStats();
     const kindCount = { "简答": 0, "论述": 0, "材料分析": 0 };
     subjective.forEach((s) => { kindCount[s.kind] = (kindCount[s.kind] || 0) + 1; });
@@ -1479,6 +1740,152 @@
           '<button type="button" class="chip' + (ui.subjStatus === "mastered" ? " active" : "") + '" data-action="set-subj-status" data-status="mastered">已掌握 ' + stats.mastered + "</button>" +
         "</div></div>" +
         '<div class="subj-filter-row"><label for="subj-chapter-select">章节</label><div class="select-wrap"><select id="subj-chapter-select" aria-label="按章节筛选主观题">' + chapterOptions + "</select>" + icon("chevronDown", 16) + "</div></div>" +
+      "</div>" +
+      listHtml
+    );
+  }
+
+  /* ---------------- 渲染：汉译英 ---------------- */
+  function normalizeEnText(text) {
+    return String(text || "")
+      .toLowerCase()
+      .replace(/[’‘`]/g, "'")
+      .replace(/[^a-z0-9' ]+/g, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+  }
+
+  function gradeTranslation(text, s) {
+    const norm = normalizeEnText(text);
+    const padded = " " + norm + " ";
+    const matched = [];
+    const missed = [];
+    s.keyPoints.forEach(function (pt) {
+      const ok = pt.alts.some(function (alt) {
+        const a = normalizeEnText(alt);
+        if (!a) return false;
+        if (a.indexOf(" ") >= 0) return padded.indexOf(" " + a + " ") >= 0 || norm.indexOf(a) >= 0;
+        return padded.indexOf(" " + a + " ") >= 0;
+      });
+      if (ok) matched.push(pt.label);
+      else missed.push(pt.label);
+    });
+    const score = s.keyPoints.length ? Math.round((matched.length / s.keyPoints.length) * 100) : 0;
+    return { score: score, matched: matched, missed: missed, passed: score >= 60 };
+  }
+
+  function submitTranslation(id) {
+    const s = subjById[id];
+    if (!s) return;
+    const input = document.getElementById("trans-input-" + id);
+    const text = (input ? input.value : (ui.transDrafts[id] || "")).trim();
+    if (!text) {
+      showToast("请先输入英文译文再提交", "warn");
+      return;
+    }
+    const res = gradeTranslation(text, s);
+    const prev = state.subjective[id] || {};
+    state.subjective[id] = {
+      mastered: !!prev.mastered || res.passed,
+      lastText: text,
+      lastScore: res.score,
+      lastMatched: res.matched,
+      lastMissed: res.missed,
+      lastAt: Date.now(),
+      at: prev.at || Date.now()
+    };
+    ui.transDrafts[id] = text;
+    const key = dateKey();
+    state.activity[key] = (state.activity[key] || 0) + 1;
+    saveState();
+    showToast(res.passed ? (prev.mastered ? "要点基本齐全，继续保持" : "要点基本齐全，已自动标记为掌握") : "还差一些要点，对照参考译文再试试", res.passed ? "success" : "warn");
+    render({ keepScroll: true });
+  }
+
+  function toggleRef(id) {
+    const st = state.subjective[id];
+    const hasAttempt = !!(st && st.lastText);
+    const cur = ui.showRef[id] !== undefined ? ui.showRef[id] : hasAttempt;
+    ui.showRef[id] = !cur;
+    render({ keepScroll: true });
+  }
+
+  function renderTransCard(s) {
+    const st = state.subjective[s.id] || {};
+    const mastered = !!st.mastered;
+    const hasAttempt = typeof st.lastText === "string" && st.lastText.length > 0;
+    const draft = ui.transDrafts[s.id] !== undefined ? ui.transDrafts[s.id] : (hasAttempt ? st.lastText : "");
+    const showRef = ui.showRef[s.id] !== undefined ? ui.showRef[s.id] : hasAttempt;
+    const zh = s.prompt.join("");
+    const ref = s.answer.join("");
+    const matched = Array.isArray(st.lastMatched) ? st.lastMatched : [];
+    const pointsHtml = s.keyPoints.map(function (pt) {
+      const ok = matched.indexOf(pt.label) >= 0;
+      return '<span class="kp' + (ok ? " ok" : " miss") + '">' + (ok ? icon("check", 12) : "·") + " " + escapeHtml(pt.label) + "</span>";
+    }).join("");
+    const resultHtml = hasAttempt
+      ? '<div class="trans-result ' + (st.lastScore >= 60 ? "pass" : "fail") + '">' +
+          '<div class="trans-result-head"><strong>' + (st.lastScore >= 60 ? "要点基本齐全" : "要点还不完整") + "</strong><span>要点命中 " + matched.length + " / " + s.keyPoints.length + " · " + st.lastScore + "%</span></div>" +
+          '<div class="trans-points">' + pointsHtml + "</div>" +
+          '<div class="trans-user"><b>你的译文</b><p>' + escapeHtml(st.lastText) + "</p></div>" +
+        "</div>"
+      : "";
+    const refHtml = showRef
+      ? '<div class="trans-ref"><span class="subj-block-label">' + icon("bulb", 14) + ' 参考译文</span><p>' + escapeHtml(ref) + "</p></div>"
+      : "";
+    return '<article class="trans-card' + (mastered ? " mastered" : "") + '" id="subj-' + s.id + '">' +
+      '<div class="q-meta">' +
+        '<span class="badge badge-kind hy">汉译英</span>' +
+        '<span class="badge badge-chapter">' + escapeHtml(chapterBadge(s.chapter)) + "</span>" +
+        (mastered ? '<span class="badge badge-mastered">' + icon("check", 12) + " 已掌握</span>" : '<span class="badge badge-pending">待练习</span>') +
+        '<span class="q-index">原题 ' + s.number + "</span>" +
+      "</div>" +
+      '<div class="trans-prompt"><span class="subj-block-label">' + icon("edit", 14) + ' 中文原句</span><p>' + escapeHtml(zh) + "</p></div>" +
+      '<textarea class="trans-input" id="trans-input-' + s.id + '" data-id="' + s.id + '" rows="3" spellcheck="false" placeholder="在这里输入你的英文译文…" aria-label="输入英文译文">' + escapeHtml(draft) + "</textarea>" +
+      '<div class="trans-actions">' +
+        '<button type="button" class="btn btn-primary btn-sm" data-action="submit-trans" data-id="' + s.id + '">' + icon("check", 14) + " " + (hasAttempt ? "重新提交" : "提交译文") + "</button>" +
+        '<button type="button" class="btn btn-ghost btn-sm" data-action="toggle-ref" data-id="' + s.id + '">' + icon(showRef ? "eyeOff" : "eye", 14) + (showRef ? " 隐藏参考译文" : " 查看参考译文") + "</button>" +
+        '<button type="button" class="btn btn-ghost btn-sm" data-action="toggle-subj-mastered" data-id="' + s.id + '">' + icon(mastered ? "rotate" : "check", 14) + (mastered ? " 取消已掌握" : " 标记已掌握") + "</button>" +
+        '<span class="trans-tip">Ctrl + Enter 提交</span>' +
+      "</div>" +
+      resultHtml +
+      refHtml +
+    "</article>";
+  }
+
+  function renderTranslationPage() {
+    const stats = getSubjStats();
+    const shown = subjective.filter(function (s) {
+      if (ui.subjChapter !== null && s.chapter !== ui.subjChapter) return false;
+      if (ui.subjStatus === "mastered" && !isSubjMastered(s.id)) return false;
+      if (ui.subjStatus === "pending" && isSubjMastered(s.id)) return false;
+      return true;
+    });
+    const chapterOptions = '<option value="all"' + (ui.subjChapter === null ? " selected" : "") + ">全部" + CHAPTER_WORD + "</option>" +
+      chapters.map(function (ch) {
+        return '<option value="' + ch.id + '"' + (ui.subjChapter === ch.id ? " selected" : "") + ">" + escapeHtml(ch.label + " · " + ch.name) + "</option>";
+      }).join("");
+    const listHtml = shown.length
+      ? '<div class="trans-list">' + shown.map(renderTransCard).join("") + "</div>"
+      : '<div class="empty-state subj-empty"><div class="empty-art">' + icon("edit", 32) + '</div><h3>没有符合条件的句子</h3><p>换个单元或状态筛选试试；也可以直接随机抽一句。</p><button type="button" class="btn btn-primary" data-action="reset-subj-filters">重置筛选</button></div>';
+
+    return (
+      '<header class="page-head">' +
+        '<div><p class="eyebrow">TRANSLATION PRACTICE</p><h1>汉译英</h1><p class="page-desc">前四单元翻译练习共 ' + SUBJ_TOTAL + ' 句，考试从中选 5 句。输入英文译文后提交，系统按关键要点自动比对并给出参考译文；标为「已掌握」后可筛选复习。</p></div>' +
+        '<div class="subj-head-actions"><button type="button" class="btn btn-primary" data-action="random-subj">' + icon("shuffle") + " 随机抽一句</button></div>" +
+      "</header>" +
+      '<div class="wrong-summary">' +
+        '<div class="mini-stat"><span>句子总数</span><strong>' + stats.total + "</strong><small>Unit 1–4 · 每单元 6 句</small></div>" +
+        '<div class="mini-stat mastered"><span>已掌握</span><strong>' + stats.mastered + "</strong><small>要点齐全或手动标记</small></div>" +
+        '<div class="mini-stat pending"><span>待练习</span><strong>' + stats.pending + "</strong><small>还没掌握的句子</small></div>" +
+      "</div>" +
+      '<div class="subj-filters">' +
+        '<div class="subj-filter-row"><label>状态</label><div class="chips">' +
+          '<button type="button" class="chip' + (ui.subjStatus === "all" ? " active" : "") + '" data-action="set-subj-status" data-status="all">全部 ' + SUBJ_TOTAL + "</button>" +
+          '<button type="button" class="chip' + (ui.subjStatus === "pending" ? " active" : "") + '" data-action="set-subj-status" data-status="pending">待练习 ' + stats.pending + "</button>" +
+          '<button type="button" class="chip' + (ui.subjStatus === "mastered" ? " active" : "") + '" data-action="set-subj-status" data-status="mastered">已掌握 ' + stats.mastered + "</button>" +
+        "</div></div>" +
+        '<div class="subj-filter-row"><label for="subj-chapter-select">' + CHAPTER_WORD + '</label><div class="select-wrap"><select id="subj-chapter-select" aria-label="按单元筛选">' + chapterOptions + "</select>" + icon("chevronDown", 16) + "</div></div>" +
       "</div>" +
       listHtml
     );
@@ -1557,6 +1964,7 @@
 
     app.innerHTML = '<div class="app-shell">' + renderSidebar() + '<main class="main"><div class="page">' + page + "</div></main>" + renderBottomNav() + "</div>";
     renderModal();
+    syncAudioUI();
     if (opts.keepScroll) window.scrollTo(0, y);
     else window.scrollTo(0, 0);
 
@@ -1596,6 +2004,7 @@
       location.hash = "#/home";
       return;
     }
+    if (route !== "quiz") stopTTS();
     ui.route = route;
     render();
   }
@@ -1738,8 +2147,32 @@
       case "reset-subj-filters":
         resetSubjFilters();
         break;
+      case "tts-play":
+        playAudio(actionEl.dataset.qid);
+        break;
+      case "tts-replay":
+        replayAudio(actionEl.dataset.qid);
+        break;
+      case "tts-speed":
+        cycleTtsRate();
+        break;
+      case "toggle-script":
+        toggleScript(actionEl.dataset.qid);
+        break;
+      case "submit-trans":
+        submitTranslation(actionEl.dataset.id);
+        break;
+      case "toggle-ref":
+        toggleRef(actionEl.dataset.id);
+        break;
       default:
         break;
+    }
+  });
+
+  document.addEventListener("input", function (e) {
+    if (e.target && e.target.classList && e.target.classList.contains("trans-input")) {
+      ui.transDrafts[e.target.dataset.id] = e.target.value;
     }
   });
 
@@ -1764,6 +2197,11 @@
       }
     }
     if (ui.modal) return;
+    if (e.key === "Enter" && (e.ctrlKey || e.metaKey) && e.target && e.target.classList && e.target.classList.contains("trans-input")) {
+      e.preventDefault();
+      submitTranslation(e.target.dataset.id);
+      return;
+    }
     if (ui.route !== "quiz" || !session) return;
     const tag = (e.target && e.target.tagName ? e.target.tagName : "").toLowerCase();
     if (tag === "input" || tag === "textarea" || tag === "select") return;
@@ -1799,14 +2237,15 @@
     }
     if (!result) {
       const k = e.key.toLowerCase();
+      const letterKeys = "abcdefghijklmno";
       let pos = -1;
-      if (k.length === 1 && "abcd".indexOf(k) >= 0) pos = "abcd".indexOf(k);
-      else if (["1", "2", "3", "4"].indexOf(k) >= 0) pos = Number(k) - 1;
+      if (k.length === 1 && letterKeys.indexOf(k) >= 0) pos = letterKeys.indexOf(k);
+      else if (/^[1-9]$/.test(k)) pos = Number(k) - 1;
       if (pos >= 0) {
         const order = getOrder(q);
         if (pos < order.length) {
           e.preventDefault();
-          if (q.type === "single") answerSingle(order[pos]);
+          if (isSingleAnswer(q)) answerSingle(order[pos]);
           else toggleMulti(order[pos]);
         }
       }
