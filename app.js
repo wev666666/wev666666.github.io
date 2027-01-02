@@ -171,6 +171,23 @@
     return m ? m.length : 0;
   }
 
+  function isListenGroup(q) {
+    return !!(q && q.type === "listening" && Array.isArray(q.subQuestions) && q.subQuestions.length);
+  }
+
+  function listenCount(q) {
+    return isListenGroup(q) ? q.subQuestions.length : 0;
+  }
+
+  function questionTitle(q) {
+    if (isCloze(q)) return "选词填空 · " + SUBJECT.cloze[q.passageId].title;
+    if (isListenGroup(q)) {
+      const a = SUBJECT.audios && SUBJECT.audios[q.audioId];
+      return a ? "听力 · " + a.kind + " · " + a.title : "听力";
+    }
+    return truncate(q.stem, 64);
+  }
+
   /* ---------------- 本地存储 ---------------- */
   let storageAvailable = true;
   try {
@@ -254,6 +271,7 @@
     showRef: {},
     transDrafts: {},
     clozeActive: {},
+    listenActive: {},
     ttsRate: 1,
     modal: null
   };
@@ -496,6 +514,30 @@
     return order;
   }
 
+  function getSubOrder(q, si) {
+    if (!session.orders) session.orders = {};
+    const opts = q.subQuestions[si].options;
+    const key = q.id + ":" + si;
+    const cached = session.orders[key];
+    if (Array.isArray(cached) && cached.length === opts.length) return cached;
+    let order = opts.map((_, i) => i);
+    if (session.config.shuffleOptions && !q.noShuffle) {
+      const pinned = order.filter((i) => /^以上/.test(opts[i]));
+      const movable = order.filter((i) => !/^以上/.test(opts[i]));
+      order = shuffle(movable).concat(pinned);
+    }
+    session.orders[key] = order;
+    saveState();
+    return order;
+  }
+
+  function subOrderFor(q, si) {
+    const opts = q.subQuestions[si].options;
+    const cached = session && session.orders ? session.orders[q.id + ":" + si] : null;
+    if (Array.isArray(cached) && cached.length === opts.length) return cached;
+    return opts.map(function (_, i) { return i; });
+  }
+
   function recordAnswer(q, answer, correct) {
     const rec = state.records[q.id] || {
       seen: false, correctCount: 0, wrongCount: 0, lastCorrect: false,
@@ -691,6 +733,76 @@
     render({ keepScroll: true, feedback: true });
   }
 
+  /* ---- 听力：整段音频为一题，内含 1–2 个小题，逐小题选好后统一提交 ---- */
+  function listenDraft(q) {
+    const n = listenCount(q);
+    const arr = session && session.drafts && Array.isArray(session.drafts[q.id]) ? session.drafts[q.id].slice(0, n) : [];
+    while (arr.length < n) arr.push(null);
+    for (let i = 0; i < arr.length; i++) {
+      if (arr[i] !== null && (typeof arr[i] !== "number" || arr[i] < 0 || arr[i] >= q.subQuestions[i].options.length)) arr[i] = null;
+    }
+    return arr;
+  }
+
+  function activeListenSub(q, draft) {
+    const n = listenCount(q);
+    const d = draft || listenDraft(q);
+    let a = ui.listenActive[q.id];
+    if (typeof a !== "number" || a < 0 || a >= n) a = -1;
+    if (a >= 0 && d[a] !== null) {
+      const firstEmpty = d.indexOf(null);
+      if (firstEmpty >= 0) a = firstEmpty;
+    }
+    if (a < 0) {
+      const firstEmpty = d.indexOf(null);
+      a = firstEmpty >= 0 ? firstEmpty : 0;
+    }
+    return a;
+  }
+
+  function pickListenOption(si, origIdx) {
+    if (!session) return;
+    const q = currentQuestion();
+    if (!isListenGroup(q) || session.results[q.id]) return;
+    const subs = q.subQuestions;
+    if (si < 0 || si >= subs.length) return;
+    if (origIdx < 0 || origIdx >= subs[si].options.length) return;
+    const draft = listenDraft(q);
+    draft[si] = origIdx;
+    session.drafts[q.id] = draft;
+    let next = -1;
+    for (let i = 1; i <= subs.length; i++) {
+      const j = (si + i) % subs.length;
+      if (draft[j] === null) { next = j; break; }
+    }
+    ui.listenActive[q.id] = next >= 0 ? next : si;
+    saveState();
+    render({ keepScroll: true });
+  }
+
+  function submitListen() {
+    if (!session) return;
+    const q = currentQuestion();
+    if (!isListenGroup(q) || session.results[q.id]) return;
+    const n = listenCount(q);
+    const draft = listenDraft(q);
+    const empty = [];
+    draft.forEach(function (v, i) { if (v === null) empty.push(i + 1); });
+    if (empty.length) {
+      ui.listenActive[q.id] = draft.indexOf(null);
+      render({ keepScroll: true });
+      showToast("还有 " + empty.length + " 小题没选（第 " + empty.join("、") + " 小题）", "warn");
+      return;
+    }
+    stopTTS();
+    const correctCount = draft.filter(function (v, i) { return v === q.subQuestions[i].answer; }).length;
+    const correct = correctCount === n;
+    const meta = recordAnswer(q, { kind: "listening", chosen: draft.slice(), correctCount: correctCount }, correct);
+    session.results[q.id] = { correct: correct, chosen: draft.slice(), correctCount: correctCount, total: n, justMastered: meta.justMastered, at: Date.now() };
+    saveState();
+    render({ keepScroll: true, feedback: true });
+  }
+
   function nextQuestion() {
     if (!session) return;
     stopTTS();
@@ -735,17 +847,28 @@
     });
     const answered = correct + wrong;
     const clozeReview = [];
+    const listenReview = [];
     session.ids.forEach((id) => {
       const q = byId[id];
-      if (!isCloze(q)) return;
       const r = session.results[id];
-      clozeReview.push({
-        id: id,
-        answered: !!r,
-        chosen: r && Array.isArray(r.chosen) ? r.chosen.slice() : null,
-        correctCount: r && typeof r.correctCount === "number" ? r.correctCount : 0,
-        total: clozeBlankCount(q)
-      });
+      if (isCloze(q)) {
+        clozeReview.push({
+          id: id,
+          answered: !!r,
+          chosen: r && Array.isArray(r.chosen) ? r.chosen.slice() : null,
+          correctCount: r && typeof r.correctCount === "number" ? r.correctCount : 0,
+          total: clozeBlankCount(q)
+        });
+      }
+      if (isListenGroup(q)) {
+        listenReview.push({
+          id: id,
+          answered: !!r,
+          chosen: r && Array.isArray(r.chosen) ? r.chosen.slice() : null,
+          correctCount: r && typeof r.correctCount === "number" ? r.correctCount : 0,
+          total: listenCount(q)
+        });
+      }
     });
     const summary = {
       mode: session.config.mode,
@@ -757,6 +880,7 @@
       skipped: skipped,
       wrongIds: wrongIds,
       clozeReview: clozeReview,
+      listenReview: listenReview,
       masteredCount: masteredCount,
       accuracy: answered ? Math.round((correct / answered) * 100) : 0,
       duration: Date.now() - (session.startedAt || Date.now()),
@@ -1130,7 +1254,7 @@
           const rec = state.records[q.id];
           return '<a class="recent-item" href="#/wrong">' +
             '<span class="recent-dot"></span>' +
-            '<span class="recent-item-body"><p>' + escapeHtml(isCloze(q) ? "选词填空 · " + SUBJECT.cloze[q.passageId].title : truncate(q.stem, 64)) + "</p>" +
+            '<span class="recent-item-body"><p>' + escapeHtml(questionTitle(q)) + "</p>" +
             "<span>" + q.typeLabel + " · " + escapeHtml(chapterBadge(q.chapter)) + " · 错 " + rec.wrongCount + " 次</span></span>" +
           "</a>";
         }).join("") + "</div>"
@@ -1428,14 +1552,18 @@
     render({ keepScroll: true });
   }
 
+  function renderScriptHtml(audio) {
+    return audio.lines.map(function (l) {
+      if (l.who === "N") return '<p class="script-line narrator">' + escapeHtml(l.text) + "</p>";
+      return '<p class="script-line"><span class="script-who">' + (l.who === "W" ? "W" : "M") + "</span>" + escapeHtml(l.text) + "</p>";
+    }).join("");
+  }
+
   function renderAudioPanel(q, audio, opts) {
     opts = opts || {};
     const showScript = opts.forceScript || !!ui.scriptOpen[q.id];
     const supported = ttsSupported();
-    const lines = audio.lines.map(function (l) {
-      if (l.who === "N") return '<p class="script-line narrator">' + escapeHtml(l.text) + "</p>";
-      return '<p class="script-line"><span class="script-who">' + (l.who === "W" ? "W" : "M") + "</span>" + escapeHtml(l.text) + "</p>";
-    }).join("");
+    const lines = renderScriptHtml(audio);
     return '<section class="audio-panel" data-audio-qid="' + q.id + '">' +
       '<div class="audio-main">' +
         '<button type="button" class="audio-play" data-action="tts-play" data-qid="' + q.id + '" aria-label="播放听力">' + icon("play", 20) + "</button>" +
@@ -1599,6 +1727,108 @@
     "</div>";
   }
 
+  /* ---------------- 听力：整段音频 + 小题组 ---------------- */
+  function renderListenOptions(q, si, order, draftVal, result) {
+    const sub = q.subQuestions[si];
+    return '<div class="options listen-options" role="group" aria-label="第 ' + (si + 1) + ' 小题选项">' + order.map(function (origIdx, pos) {
+      const letter = letterOf(pos);
+      const isCorrect = sub.answer === origIdx;
+      let cls = "";
+      let mark = "";
+      let selected = false;
+      if (result) {
+        const chosen = Array.isArray(result.chosen) ? result.chosen[si] : null;
+        if (isCorrect) cls = " correct";
+        else if (chosen === origIdx) cls = " wrong";
+        else cls = " dim";
+        if (isCorrect) mark = '<span class="option-mark">' + icon("check", 14) + "</span>";
+        else if (chosen === origIdx) mark = '<span class="option-mark">' + icon("x", 14) + "</span>";
+      } else if (draftVal === origIdx) {
+        cls = " selected";
+        selected = true;
+        mark = '<span class="option-mark check-box">' + icon("check", 14) + "</span>";
+      }
+      return '<button type="button" class="option' + cls + '" data-action="listen-option" data-sub="' + si + '" data-orig="' + origIdx + '"' + (result ? " disabled" : "") + ' aria-pressed="' + (selected ? "true" : "false") + '">' +
+        '<span class="option-letter">' + letter + "</span>" +
+        '<span class="option-text">' + escapeHtml(sub.options[origIdx]) + "</span>" +
+        mark +
+      "</button>";
+    }).join("") + "</div>";
+  }
+
+  function renderListenGroups(q, result, draft, active) {
+    const silent = !!(result && result.silent);
+    return '<div class="listen-list">' + q.subQuestions.map(function (sub, si) {
+      const isActive = !result && active === si;
+      const picked = result ? null : draft[si];
+      const chosen = result && Array.isArray(result.chosen) ? result.chosen[si] : null;
+      const ok = result ? chosen === sub.answer : null;
+      const stateCls = result ? (silent ? "" : ok ? " is-right" : " is-wrong") : (picked !== null ? " is-picked" : "");
+      const order = result ? subOrderFor(q, si) : getSubOrder(q, si);
+      let flag = "";
+      if (result && !silent) {
+        flag = ok
+          ? '<span class="listen-flag ok">' + icon("check", 12) + " 正确</span>"
+          : '<span class="listen-flag bad">' + icon("x", 12) + " 错误</span>";
+      }
+      return '<section class="listen-item' + (isActive ? " is-active" : "") + stateCls + '" data-sub="' + si + '">' +
+        '<div class="listen-stem"><span class="listen-no">' + (si + 1) + "</span><span>" + escapeHtml(sub.stem) + "</span>" + flag + "</div>" +
+        renderListenOptions(q, si, order, picked, result) +
+      "</section>";
+    }).join("") + "</div>";
+  }
+
+  function renderListenActions(q, draft) {
+    const n = listenCount(q);
+    const done = draft.filter(function (v) { return v !== null; }).length;
+    return '<div class="cloze-submit listen-submit">' +
+      '<span class="cloze-submit-note">已答 <strong>' + done + "</strong> / " + n + " 小题 · 全部选好后统一提交" + (done === n ? "，可以提交了" : "") + "</span>" +
+      '<div class="cloze-submit-btns">' +
+        '<button type="button" class="btn ' + (done === n ? "btn-primary" : "btn-outline") + '" data-action="submit-listen">' + icon("check") + " 提交答案</button>" +
+      "</div>" +
+    "</div>";
+  }
+
+  function renderListenReviewList(q, chosen) {
+    const items = q.subQuestions.map(function (sub, si) {
+      const correctIdx = sub.answer;
+      const picked = Array.isArray(chosen) ? chosen[si] : null;
+      const ok = picked === null || picked === undefined ? null : picked === correctIdx;
+      const cls = ok === null ? " neutral" : ok ? " ok" : " bad";
+      const yourLine = ok === false ? '<p class="cloze-review-yours">你选的是 <s>' + escapeHtml(sub.options[picked]) + "</s></p>" : "";
+      return '<li class="cloze-review-item' + cls + '">' +
+        '<span class="cloze-review-no">' + (si + 1) + "</span>" +
+        '<div class="cloze-review-body">' +
+          '<p class="cloze-review-word"><span class="listen-review-stem">' + escapeHtml(sub.stem) + "</span>" +
+            (ok === false ? '<span class="cloze-review-flag">' + icon("x", 12) + " 选错</span>" : "") + "</p>" +
+          '<p class="listen-review-answer">正确答案：<strong>' + escapeHtml(sub.options[correctIdx]) + "</strong></p>" +
+          yourLine +
+          '<p class="cloze-review-explain">' + escapeHtml(sub.explain) + "</p>" +
+        "</div>" +
+      "</li>";
+    }).join("");
+    return '<div class="cloze-review listen-review">' +
+      '<div class="cloze-review-head"><span class="explain-label">' + icon("list", 14) + " 逐题对照 · 正确答案与解析</span>" +
+        '<span class="cloze-review-count">共 ' + q.subQuestions.length + " 小题</span></div>" +
+      '<ol class="cloze-review-list">' + items + "</ol>" +
+    "</div>";
+  }
+
+  function renderListenFeedback(q, result) {
+    const n = listenCount(q);
+    const okN = typeof result.correctCount === "number" ? result.correctCount : q.subQuestions.filter(function (s, i) { return result.chosen[i] === s.answer; }).length;
+    const correct = !!result.correct;
+    let title = correct ? "全部答对，回答正确" : "答对 " + okN + " / " + n + " 小题，已收进错题本";
+    if (correct && result.justMastered) title = "全部答对，这道错题已掌握";
+    return '<div class="feedback ' + (correct ? "correct" : "wrong") + ' listen-feedback">' +
+      '<div class="feedback-head">' +
+        '<span class="feedback-icon">' + icon(correct ? "check" : "x", 17) + "</span>" +
+        '<div><strong class="feedback-title">' + title + "</strong><p>答对 <strong class=\"ans-strong\">" + okN + " / " + n + "</strong> 小题 · 听力原文已在上面展开，下面可以逐题对照答案与解析。</p></div>" +
+      "</div>" +
+      renderListenReviewList(q, result.chosen) +
+    "</div>";
+  }
+
   /* ---------------- 渲染：答题 ---------------- */
   function renderChoiceOptions(q, order, result) {
     const isMulti = q.type === "multi";
@@ -1633,6 +1863,9 @@
   function answerText(q) {
     if (isCloze(q)) {
       return "正确答案：" + q.answers.map(function (a, i) { return (i + 1) + ". " + q.options[a]; }).join("  ");
+    }
+    if (isListenGroup(q)) {
+      return "正确答案：" + q.subQuestions.map(function (s, i) { return (i + 1) + ". " + s.options[s.answer]; }).join("  ");
     }
     if (isSingleAnswer(q)) {
       const idx = q.answers[0];
@@ -1683,7 +1916,8 @@
     const result = session.results[q.id];
     const answered = !!result;
     const rec = state.records[q.id];
-    const order = getOrder(q);
+    const listen = isListenGroup(q);
+    const order = (isCloze(q) || listen) ? null : getOrder(q);
     const total = session.ids.length;
     const pct = Math.round(((session.index + 1) / total) * 100);
     const answeredList = Object.values(session.results);
@@ -1696,6 +1930,8 @@
     const cloze = isCloze(q) ? SUBJECT.cloze[q.passageId] : null;
     const cDraft = cloze ? clozeDraft(q) : null;
     const cActive = cloze && !answered ? activeClozeBlank(q, cDraft) : -1;
+    const lDraft = listen ? listenDraft(q) : null;
+    const lActive = listen && !answered ? activeListenSub(q, lDraft) : -1;
 
     let modeHint = "按顺序作答";
     if (session.config.mode === "random") modeHint = "题目已乱序";
@@ -1713,6 +1949,7 @@
 
     let hint = "";
     if (cloze) hint = answered ? "Enter 继续" : "A–O 填词 · Backspace 取回 · Enter 提交";
+    else if (listen) hint = answered ? "Enter 继续" : "A–D / 1–4 选选项 · Enter 提交";
     else if (isMulti) hint = answered ? "Enter 继续" : "A–D 多选，Enter 提交";
     else hint = answered ? "Enter 继续" : "快捷键 A–D / 1–4";
 
@@ -1728,13 +1965,14 @@
       : "";
 
     const clozeSubmit = cloze && !answered ? renderClozeActions(q, cDraft) : "";
+    const listenSubmit = listen && !answered ? renderListenActions(q, lDraft) : "";
 
     const hintText = cloze
       ? "选词填空：点词库里的词，它会自动填入当前空格；点已填的空格可把词取回重填；填满 10 空后统一提交"
-      : isMulti
-        ? "多选题：选出所有正确选项后点击「提交答案」"
-        : q.type === "listening"
-          ? "听力：先播放音频（可重听、调语速），再点击选项作答"
+      : listen
+        ? "听力：先播放音频（可暂停、重听、调语速），逐小题选好答案后点击「提交答案」；提交后会展开听力原文与逐题解析"
+        : isMulti
+          ? "多选题：选出所有正确选项后点击「提交答案」"
           : q.type === "reading"
             ? "阅读理解：阅读短文后点击选项作答"
             : "点击选项即可作答，作答后显示解析";
@@ -1760,14 +1998,17 @@
           masteredBadge +
           '<span class="q-index">' + (IS_EN ? "Q" + q.number : "原题 " + q.number) + "</span>" +
         "</div>" +
-        (audio ? renderAudioPanel(q, audio) : "") +
+        (audio ? renderAudioPanel(q, audio, listen && answered ? { forceScript: true } : {}) : "") +
         (cloze ? renderClozePassage(q, cloze, answered ? { answered: true, chosen: result.chosen } : { draft: cDraft, active: cActive }) : "") +
         (passage ? renderPassage(passage) : "") +
         '<div class="q-stem">' + formatInline(q.stem) + "</div>" +
-        (cloze ? (answered ? "" : renderClozeBank(q, cDraft)) : renderChoiceOptions(q, order, result)) +
+        (listen
+          ? renderListenGroups(q, answered ? result : null, lDraft, lActive)
+          : (cloze ? (answered ? "" : renderClozeBank(q, cDraft)) : renderChoiceOptions(q, order, result))) +
         multiSubmit +
         clozeSubmit +
-        (answered ? (cloze ? renderClozeFeedback(q, cloze, result) : renderFeedback(q, result, order)) : answerHint) +
+        listenSubmit +
+        (answered ? (cloze ? renderClozeFeedback(q, cloze, result) : listen ? renderListenFeedback(q, result) : renderFeedback(q, result, order)) : answerHint) +
       "</article>" +
       '<div class="quiz-footer">' +
         '<button type="button" class="btn btn-ghost" data-action="prev-question"' + (session.index === 0 ? " disabled" : "") + ">" + icon("arrowLeft") + " 上一题</button>" +
@@ -1784,6 +2025,11 @@
       const total = clozeBlankCount(q) || (ans.chosen ? ans.chosen.length : 0);
       const okN = typeof ans.correctCount === "number" ? ans.correctCount : 0;
       return "填对 " + okN + " / " + total + " 空";
+    }
+    if (ans.kind === "listening") {
+      const total = listenCount(q) || (ans.chosen ? ans.chosen.length : 0);
+      const okN = typeof ans.correctCount === "number" ? ans.correctCount : 0;
+      return "答对 " + okN + " / " + total + " 小题";
     }
     if (ans.kind === "single") {
       const idx = ans.chosenIndex;
@@ -1813,6 +2059,17 @@
         renderWordGloss(q, cloze) +
       "</div>";
     }
+    if (isListenGroup(q)) {
+      const picked = ans && ans.kind === "listening" && Array.isArray(ans.chosen) ? ans.chosen : null;
+      const shown = picked || q.subQuestions.map(function (s) { return s.answer; });
+      return '<div class="wrong-detail">' +
+        (audio ? renderAudioPanel(q, audio, { forceScript: true }) : "") +
+        '<div class="q-stem">' + formatInline(q.stem) + "</div>" +
+        renderListenGroups(q, { chosen: shown, silent: !picked }, null, -1) +
+        '<div class="detail-answer"><strong>你的上次作答：</strong>' + escapeHtml(formatUserAnswer(q, ans)) + "</div>" +
+        renderListenReviewList(q, picked) +
+      "</div>";
+    }
     const optionsHtml = '<div class="options' + (q.type === "multi" ? " multi" : "") + '">' + q.options.map((text, idx) => {
       const isCorrect = q.answers.indexOf(idx) >= 0;
       const isUserWrong = chosen.indexOf(idx) >= 0 && !isCorrect;
@@ -1832,6 +2089,15 @@
     "</div>";
   }
 
+  function wrongCardTitle(q) {
+    if (isCloze(q)) return SUBJECT.cloze[q.passageId].title + "（" + clozeBlankCount(q) + " 空）";
+    if (isListenGroup(q)) {
+      const a = SUBJECT.audios && SUBJECT.audios[q.audioId];
+      return (a ? a.kind + " · " + a.title : "听力") + "（" + listenCount(q) + " 小题）";
+    }
+    return truncate(q.stem, 130);
+  }
+
   function renderWrongCard(q, rec) {
     const open = !!ui.expandedWrong[q.id];
     const badge = rec.wrongMastered
@@ -1844,7 +2110,7 @@
         badge +
         '<span class="wrong-count">错 ' + rec.wrongCount + " 次</span>" +
       "</div>" +
-      '<h3 class="wrong-stem">' + escapeHtml(isCloze(q) ? SUBJECT.cloze[q.passageId].title + "（" + clozeBlankCount(q) + " 空）" : truncate(q.stem, 130)) + "</h3>" +
+      '<h3 class="wrong-stem">' + escapeHtml(wrongCardTitle(q)) + "</h3>" +
       '<div class="wrong-meta-line"><span>最近作答：' + formatDateTime(rec.lastAt) + "</span><span>你的答案：<b>" + escapeHtml(formatUserAnswer(q, rec.lastAnswer)) + "</b></span></div>" +
       '<div class="wrong-actions">' +
         '<button type="button" class="btn btn-sm btn-primary-soft" data-action="practice-one" data-qid="' + q.id + '">' + icon("play", 14) + " 练这题</button>" +
@@ -2205,6 +2471,8 @@
 
     const clozeMap = {};
     (s.clozeReview || []).forEach(function (cr) { clozeMap[cr.id] = cr; });
+    const listenMap = {};
+    (s.listenReview || []).forEach(function (lr) { listenMap[lr.id] = lr; });
 
     const wrongItems = s.wrongIds.map((id) => {
       const q = byId[id];
@@ -2215,6 +2483,11 @@
         const cr = clozeMap[id];
         title = "选词填空 · " + SUBJECT.cloze[q.passageId].title;
         sub = "选词填空 · " + escapeHtml(chapterBadge(q.chapter)) + " · 填对 " + (cr && cr.chosen ? cr.correctCount : 0) + " / " + clozeBlankCount(q) + " 空";
+      } else if (isListenGroup(q)) {
+        const lr = listenMap[id];
+        const a = SUBJECT.audios && SUBJECT.audios[q.audioId];
+        title = "听力 · " + (a ? a.kind + " · " + a.title : "");
+        sub = "听力 · " + escapeHtml(chapterBadge(q.chapter)) + " · 答对 " + (lr && lr.chosen ? lr.correctCount : 0) + " / " + listenCount(q) + " 小题";
       }
       return '<div class="summary-wrong-item">' +
         '<div><p>' + escapeHtml(title) + "</p><span>" + sub + "</span></div>" +
@@ -2238,6 +2511,27 @@
         renderClozePassage(q, cloze, { answered: true, chosen: chosen }) +
         renderClozeReviewList(q, cloze, chosen) +
         renderWordGloss(q, cloze) +
+      "</details>";
+    }).join("");
+
+    const listenRecaps = (s.listenReview || []).map(function (lr) {
+      const q = byId[lr.id];
+      if (!q || !isListenGroup(q)) return "";
+      const audio = SUBJECT.audios && SUBJECT.audios[q.audioId];
+      if (!audio) return "";
+      const chosen = Array.isArray(lr.chosen) ? lr.chosen : null;
+      const okN = chosen ? q.subQuestions.filter(function (sub, i) { return chosen[i] === sub.answer; }).length : 0;
+      const status = !lr.answered
+        ? '<span class="badge badge-pending">未作答</span>'
+        : okN === lr.total
+          ? '<span class="badge badge-mastered">' + icon("check", 12) + " 全部答对</span>"
+          : '<span class="badge badge-pending">答对 ' + okN + " / " + lr.total + " 小题</span>";
+      const shown = chosen || q.subQuestions.map(function (sub) { return sub.answer; });
+      return '<details class="cloze-recap listen-recap" open>' +
+        '<summary><span class="cloze-recap-title">' + escapeHtml(audio.kind + " · " + audio.title) + '</span><span class="cloze-recap-meta">' + escapeHtml(chapterBadge(q.chapter)) + " · " + lr.total + " 小题</span>" + status + "</summary>" +
+        renderAudioPanel(q, audio, { forceScript: true }) +
+        renderListenGroups(q, { chosen: shown, silent: !chosen }, null, -1) +
+        renderListenReviewList(q, chosen) +
       "</details>";
     }).join("");
 
@@ -2268,6 +2562,9 @@
         : '<div class="panel summary-wrong"><div class="recent-empty"><span class="mini-ring">' + icon("check") + "</span><span>" + (s.correct + s.wrong > 0 ? "已作答的题目全部正确，保持这个手感。" : "没有答错的题目。") + "</span></div></div>") +
       (clozeRecaps
         ? '<section class="panel summary-cloze"><div class="panel-head"><h3>选词填空回顾</h3><span class="muted">' + (s.clozeReview || []).length + " 篇 · 结算后展示每空答案、解析与词语意思</span></div>" + clozeRecaps + "</section>"
+        : "") +
+      (listenRecaps
+        ? '<section class="panel summary-cloze summary-listen"><div class="panel-head"><h3>听力回顾</h3><span class="muted">' + (s.listenReview || []).length + " 段 · 结算后展开听力原文、答案与解析</span></div>" + listenRecaps + "</section>"
         : "") +
       '<div class="summary-actions">' +
         (isWrongMode
@@ -2433,6 +2730,12 @@
       case "submit-cloze":
         submitCloze();
         break;
+      case "listen-option":
+        pickListenOption(Number(actionEl.dataset.sub), Number(actionEl.dataset.orig));
+        break;
+      case "submit-listen":
+        submitListen();
+        break;
       case "prev-question":
         prevQuestion();
         break;
@@ -2563,7 +2866,7 @@
       return;
     }
     if (e.key === "Enter") {
-      if (act === "next-question" || act === "prev-question" || act === "exit-quiz" || act === "submit-multi" || act === "submit-cloze") return;
+      if (act === "next-question" || act === "prev-question" || act === "exit-quiz" || act === "submit-multi" || act === "submit-cloze" || act === "submit-listen") return;
       if (result) {
         e.preventDefault();
         nextQuestion();
@@ -2572,6 +2875,11 @@
       if (isCloze(q)) {
         e.preventDefault();
         submitCloze();
+        return;
+      }
+      if (isListenGroup(q)) {
+        e.preventDefault();
+        submitListen();
         return;
       }
       if (q.type === "multi") {
@@ -2584,6 +2892,20 @@
     if (!result) {
       const k = e.key.toLowerCase();
       const letterKeys = "abcdefghijklmno";
+      if (isListenGroup(q)) {
+        const subs = q.subQuestions;
+        let si = ui.listenActive[q.id];
+        if (typeof si !== "number" || si < 0 || si >= subs.length) si = 0;
+        const sOrder = getSubOrder(q, si);
+        let lpos = -1;
+        if (k.length === 1 && "abcd".indexOf(k) >= 0) lpos = "abcd".indexOf(k);
+        else if (/^[1-4]$/.test(k)) lpos = Number(k) - 1;
+        if (lpos >= 0 && lpos < sOrder.length) {
+          e.preventDefault();
+          pickListenOption(si, sOrder[lpos]);
+        }
+        return;
+      }
       const order = getOrder(q);
       if (isCloze(q)) {
         if (e.key === "Backspace" || e.key === "Delete") {
