@@ -160,6 +160,17 @@
     return "ABCDEFGHIJKLMNO"[idx] || "?";
   }
 
+  function isCloze(q) {
+    return !!(q && q.type === "cloze" && q.passageId && SUBJECT.cloze && SUBJECT.cloze[q.passageId]);
+  }
+
+  function clozeBlankCount(q) {
+    if (!isCloze(q)) return 0;
+    if (q.blankCount) return q.blankCount;
+    const m = SUBJECT.cloze[q.passageId].paragraphs.join(" ").match(/\{\{\d+\}\}/g);
+    return m ? m.length : 0;
+  }
+
   /* ---------------- 本地存储 ---------------- */
   let storageAvailable = true;
   try {
@@ -201,6 +212,9 @@
       Object.keys(state.subjective).forEach((id) => {
         if (!subjById[id]) delete state.subjective[id];
       });
+      if (state.lastSummary && Array.isArray(state.lastSummary.wrongIds) && state.lastSummary.wrongIds.some((id) => !byId[id])) {
+        state.lastSummary = null;
+      }
       return state;
     } catch (err) {
       return base;
@@ -239,6 +253,7 @@
     scriptOpen: {},
     showRef: {},
     transDrafts: {},
+    clozeActive: {},
     ttsRate: 1,
     modal: null
   };
@@ -553,6 +568,129 @@
     render({ keepScroll: true, feedback: true });
   }
 
+  /* ---- 选词填空：整篇为一题，逐空把词填进短文，填满 10 空后统一提交 ---- */
+  function clozeDraft(q) {
+    const n = clozeBlankCount(q);
+    const arr = session && session.drafts && Array.isArray(session.drafts[q.id]) ? session.drafts[q.id].slice(0, n) : [];
+    while (arr.length < n) arr.push(null);
+    for (let i = 0; i < arr.length; i++) {
+      if (arr[i] !== null && (typeof arr[i] !== "number" || arr[i] < 0 || arr[i] >= q.options.length)) arr[i] = null;
+    }
+    return arr;
+  }
+
+  function activeClozeBlank(q, draft) {
+    const n = clozeBlankCount(q);
+    const d = draft || clozeDraft(q);
+    let a = ui.clozeActive[q.id];
+    if (typeof a !== "number" || a < 0 || a >= n) a = -1;
+    if (a >= 0 && d[a] !== null) {
+      const firstEmpty = d.indexOf(null);
+      if (firstEmpty >= 0) a = firstEmpty;
+    }
+    if (a < 0) {
+      const firstEmpty = d.indexOf(null);
+      a = firstEmpty >= 0 ? firstEmpty : 0;
+    }
+    return a;
+  }
+
+  function pickClozeWord(origIdx) {
+    if (!session) return;
+    const q = currentQuestion();
+    if (!isCloze(q) || session.results[q.id]) return;
+    if (origIdx < 0 || origIdx >= q.options.length) return;
+    const n = clozeBlankCount(q);
+    const draft = clozeDraft(q);
+    const usedAt = draft.indexOf(origIdx);
+    if (usedAt >= 0) {
+      ui.clozeActive[q.id] = usedAt;
+      showToast("「" + q.options[origIdx] + "」已填在第 " + (usedAt + 1) + " 空，点击该空格可取出", "warn");
+      render({ keepScroll: true });
+      return;
+    }
+    let a = ui.clozeActive[q.id];
+    if (typeof a !== "number" || a < 0 || a >= n || draft[a] !== null) {
+      a = draft.indexOf(null);
+      if (a < 0) {
+        showToast(n + " 个空都已填满，可点击空格取回修改，或直接提交答案", "warn");
+        return;
+      }
+    }
+    draft[a] = origIdx;
+    session.drafts[q.id] = draft;
+    let next = -1;
+    for (let i = 1; i <= n; i++) {
+      const j = (a + i) % n;
+      if (draft[j] === null) { next = j; break; }
+    }
+    ui.clozeActive[q.id] = next >= 0 ? next : a;
+    saveState();
+    render({ keepScroll: true });
+  }
+
+  function clearClozeBlank(i) {
+    if (!session) return;
+    const q = currentQuestion();
+    if (!isCloze(q) || session.results[q.id]) return;
+    const draft = clozeDraft(q);
+    if (i < 0 || i >= draft.length) return;
+    if (draft[i] !== null) {
+      draft[i] = null;
+      session.drafts[q.id] = draft;
+      saveState();
+    }
+    ui.clozeActive[q.id] = i;
+    render({ keepScroll: true });
+  }
+
+  function clearClozeActive(q) {
+    const draft = clozeDraft(q);
+    const a = activeClozeBlank(q, draft);
+    if (draft[a] !== null) { clearClozeBlank(a); return; }
+    for (let i = a - 1; i >= 0; i--) {
+      if (draft[i] !== null) { clearClozeBlank(i); return; }
+    }
+    for (let i = draft.length - 1; i >= 0; i--) {
+      if (draft[i] !== null) { clearClozeBlank(i); return; }
+    }
+  }
+
+  function clearClozeAll() {
+    if (!session) return;
+    const q = currentQuestion();
+    if (!isCloze(q) || session.results[q.id]) return;
+    const draft = clozeDraft(q);
+    if (draft.every(function (v) { return v === null; })) return;
+    session.drafts[q.id] = draft.map(function () { return null; });
+    ui.clozeActive[q.id] = 0;
+    saveState();
+    showToast("已清空短文中的词，重新选吧");
+    render({ keepScroll: true });
+  }
+
+  function submitCloze() {
+    if (!session) return;
+    const q = currentQuestion();
+    if (!isCloze(q) || session.results[q.id]) return;
+    const n = clozeBlankCount(q);
+    const draft = clozeDraft(q);
+    const empty = [];
+    draft.forEach(function (v, i) { if (v === null) empty.push(i + 1); });
+    if (empty.length) {
+      ui.clozeActive[q.id] = draft.indexOf(null);
+      render({ keepScroll: true });
+      showToast("还有 " + empty.length + " 空没填（第 " + empty.join("、") + " 空）", "warn");
+      return;
+    }
+    const correctCount = draft.filter(function (v, i) { return v === q.answers[i]; }).length;
+    const correct = correctCount === n;
+    const meta = recordAnswer(q, { kind: "cloze", chosen: draft.slice(), correctCount: correctCount }, correct);
+    session.results[q.id] = { correct: correct, chosen: draft.slice(), correctCount: correctCount, total: n, justMastered: meta.justMastered, at: Date.now() };
+    saveState();
+    render({ keepScroll: true, feedback: true });
+  }
+
   function nextQuestion() {
     if (!session) return;
     stopTTS();
@@ -596,6 +734,19 @@
       }
     });
     const answered = correct + wrong;
+    const clozeReview = [];
+    session.ids.forEach((id) => {
+      const q = byId[id];
+      if (!isCloze(q)) return;
+      const r = session.results[id];
+      clozeReview.push({
+        id: id,
+        answered: !!r,
+        chosen: r && Array.isArray(r.chosen) ? r.chosen.slice() : null,
+        correctCount: r && typeof r.correctCount === "number" ? r.correctCount : 0,
+        total: clozeBlankCount(q)
+      });
+    });
     const summary = {
       mode: session.config.mode,
       config: Object.assign({}, session.config),
@@ -605,6 +756,7 @@
       wrong: wrong,
       skipped: skipped,
       wrongIds: wrongIds,
+      clozeReview: clozeReview,
       masteredCount: masteredCount,
       accuracy: answered ? Math.round((correct / answered) * 100) : 0,
       duration: Date.now() - (session.startedAt || Date.now()),
@@ -941,7 +1093,7 @@
       const multiN = list.filter((q) => q.type === "multi").length;
       const subjN = subjective.filter((s) => s.chapter === ch.id).length;
       const breakdown = IS_EN
-        ? SUBJECT.types.map(function (t) { return t.short + " " + list.filter((q) => q.type === t.key).length; }).join(" · ") + " · 翻译 " + subjN
+        ? SUBJECT.types.map(function (t) { return t.short + " " + list.filter((q) => q.type === t.key).length + (t.unit || ""); }).join(" · ") + " · 翻译 " + subjN
         : "单选 " + singleN + " · 多选 " + multiN + " · 主观 " + subjN;
       const p = list.length ? Math.round((mastered / list.length) * 100) : 0;
       const no = ch.no;
@@ -978,7 +1130,7 @@
           const rec = state.records[q.id];
           return '<a class="recent-item" href="#/wrong">' +
             '<span class="recent-dot"></span>' +
-            '<span class="recent-item-body"><p>' + escapeHtml(truncate(q.stem, 64)) + "</p>" +
+            '<span class="recent-item-body"><p>' + escapeHtml(isCloze(q) ? "选词填空 · " + SUBJECT.cloze[q.passageId].title : truncate(q.stem, 64)) + "</p>" +
             "<span>" + q.typeLabel + " · " + escapeHtml(chapterBadge(q.chapter)) + " · 错 " + rec.wrongCount + " 次</span></span>" +
           "</a>";
         }).join("") + "</div>"
@@ -1070,11 +1222,11 @@
       chapters.map((ch) => '<option value="' + ch.id + '"' + (cfg.chapter === ch.id ? " selected" : "") + ">" + escapeHtml(ch.label + " · " + ch.name) + "</option>").join("");
     const typeOptions = [{ key: "all", label: "全部", count: TOTAL }].concat(
       SUBJECT.types
-        ? SUBJECT.types.map(function (t) { return { key: t.key, label: t.short || t.label, count: t.count }; })
+        ? SUBJECT.types.map(function (t) { return { key: t.key, label: t.short || t.label, count: t.count, unit: t.unit || "" }; })
         : [{ key: "single", label: "单选题", count: meta.singleCount }, { key: "multi", label: "多选题", count: meta.multiCount }]
     );
     const typeButtons = typeOptions.map(function (t) {
-      return '<button type="button" class="' + (cfg.type === t.key ? "active" : "") + '" data-action="set-type" data-type="' + t.key + '">' + escapeHtml(t.label) + " <em>" + t.count + "</em></button>";
+      return '<button type="button" class="' + (cfg.type === t.key ? "active" : "") + '" data-action="set-type" data-type="' + t.key + '">' + escapeHtml(t.label) + " <em>" + t.count + escapeHtml(t.unit || "") + "</em></button>";
     }).join("");
 
     return (
@@ -1305,23 +1457,146 @@
     "</section>";
   }
 
-  function renderClozePassage(q, cloze, result) {
-    const correctWord = cloze.bank[q.answers[0]];
+  /* ---------------- 选词填空：短文 + 词库 + 结算回顾 ---------------- */
+  function clozeBlankHtml(q, num, ctx) {
+    const i = num - 1;
+    const correctIdx = q.answers[i];
+    const correctWord = q.options[correctIdx];
+    if (ctx.answered) {
+      const chosen = Array.isArray(ctx.chosen) ? ctx.chosen[i] : correctIdx;
+      if (chosen === correctIdx || chosen === null || chosen === undefined) {
+        return '<span class="cloze-blank filled correct" title="第 ' + num + " 空：" + escapeHtml(correctWord) + '">' + escapeHtml(correctWord) + "</span>";
+      }
+      const tip = "第 " + num + " 空：你填的是 " + q.options[chosen] + "，正确答案是 " + correctWord;
+      return '<span class="cloze-blank filled wrong" title="' + escapeHtml(tip) + '">' + escapeHtml(q.options[chosen]) +
+        '<span class="cloze-fix">→ ' + escapeHtml(correctWord) + "</span></span>";
+    }
+    const val = ctx.draft ? ctx.draft[i] : null;
+    const isActive = ctx.active === i;
+    const cls = "cloze-blank pick" + (val === null ? " empty" : " filled") + (isActive ? " active" : "");
+    const label = val === null
+      ? "第 " + num + " 空，未填" + (isActive ? "，当前空格" : "")
+      : "第 " + num + " 空，已填 " + q.options[val] + "，点击取回";
+    return '<button type="button" class="' + cls + '" data-action="cloze-blank" data-blank="' + i + '" aria-label="' + escapeHtml(label) + '" title="' + escapeHtml(label) + '">' +
+      (val === null ? String(num) : escapeHtml(q.options[val])) + "</button>";
+  }
+
+  function renderClozePassage(q, cloze, opts) {
+    opts = opts || {};
+    const answered = !!opts.answered;
+    const ctx = {
+      answered: answered,
+      chosen: opts.chosen || null,
+      draft: opts.draft || null,
+      active: typeof opts.active === "number" ? opts.active : -1
+    };
     const body = cloze.paragraphs.map(function (para) {
       const filled = escapeHtml(para).replace(/\{\{(\d+)\}\}/g, function (m, n) {
-        const num = Number(n);
-        if (num === q.blankNo) {
-          if (result) return '<span class="cloze-blank filled correct">' + escapeHtml(correctWord) + "</span>";
-          return '<span class="cloze-blank current">' + num + "</span>";
-        }
-        return '<span class="cloze-blank">' + num + "</span>";
+        return clozeBlankHtml(q, Number(n), ctx);
       });
       return "<p>" + filled + "</p>";
     }).join("");
+    const n = clozeBlankCount(q);
+    let badge;
+    if (answered) {
+      if (!Array.isArray(ctx.chosen)) {
+        badge = '<span class="cloze-progress">未作答 · 已填出正确答案</span>';
+      } else {
+        const okN = q.answers.filter(function (a, i) { return ctx.chosen[i] === a; }).length;
+        badge = '<span class="cloze-progress' + (okN === n ? " all-right" : "") + '">填对 ' + okN + " / " + n + " 空</span>";
+      }
+    } else {
+      const done = ctx.draft ? ctx.draft.filter(function (v) { return v !== null && v !== undefined; }).length : 0;
+      badge = '<span class="cloze-progress">已填 ' + done + " / " + n + " 空</span>";
+    }
     return '<section class="passage-panel cloze-panel" aria-label="选词填空短文">' +
-      '<div class="passage-head"><span class="passage-label">' + icon("edit", 14) + " 选词填空 · " + escapeHtml(cloze.title) + '</span><span class="cloze-progress">第 ' + q.blankNo + " / 10 空</span></div>" +
+      '<div class="passage-head"><span class="passage-label">' + icon("edit", 14) + " 选词填空 · " + escapeHtml(cloze.title) + "</span>" + badge + "</div>" +
       body +
     "</section>";
+  }
+
+  function renderClozeBank(q, draft) {
+    return '<div class="options bank cloze-bank" role="group" aria-label="词库（每词只用一次）">' + q.options.map(function (word, idx) {
+      const usedAt = draft.indexOf(idx);
+      const used = usedAt >= 0;
+      return '<button type="button" class="option cloze-word' + (used ? " used" : "") + '" data-action="cloze-word" data-orig="' + idx + '" aria-pressed="' + (used ? "true" : "false") + '"' +
+        (used ? ' title="已填入第 ' + (usedAt + 1) + ' 空"' : "") + ">" +
+        '<span class="option-letter">' + letterOf(idx) + "</span>" +
+        '<span class="option-text">' + escapeHtml(word) + "</span>" +
+        (used ? '<span class="option-mark">' + icon("check", 14) + "</span>" : "") +
+      "</button>";
+    }).join("") + "</div>";
+  }
+
+  function renderClozeActions(q, draft) {
+    const n = clozeBlankCount(q);
+    const done = draft.filter(function (v) { return v !== null; }).length;
+    return '<div class="cloze-submit">' +
+      '<span class="cloze-submit-note">已填 <strong>' + done + "</strong> / " + n + " 空 · 每词只用一次" + (done === n ? "，可以提交了" : "") + "</span>" +
+      '<div class="cloze-submit-btns">' +
+        '<button type="button" class="btn btn-ghost btn-sm" data-action="cloze-clear"' + (done ? "" : " disabled") + ">" + icon("rotate", 14) + " 清空重填</button>" +
+        '<button type="button" class="btn ' + (done === n ? "btn-primary" : "btn-outline") + '" data-action="submit-cloze">' + icon("check") + " 提交答案</button>" +
+      "</div>" +
+    "</div>";
+  }
+
+  function renderClozeReviewList(q, cloze, chosen) {
+    const n = clozeBlankCount(q);
+    const items = q.answers.map(function (ansIdx, i) {
+      const word = q.options[ansIdx];
+      const meaning = cloze.meanings && cloze.meanings[ansIdx] ? cloze.meanings[ansIdx] : "";
+      const picked = Array.isArray(chosen) ? chosen[i] : null;
+      const ok = picked === null || picked === undefined ? null : picked === ansIdx;
+      const cls = ok === null ? " neutral" : ok ? " ok" : " bad";
+      const yours = ok === false ? '<p class="cloze-review-yours">你填的是 <s>' + escapeHtml(q.options[picked]) + "</s></p>" : "";
+      const explain = q.blankExplains && q.blankExplains[i] ? '<p class="cloze-review-explain">' + escapeHtml(q.blankExplains[i]) + "</p>" : "";
+      return '<li class="cloze-review-item' + cls + '">' +
+        '<span class="cloze-review-no">' + (i + 1) + "</span>" +
+        '<div class="cloze-review-body">' +
+          '<p class="cloze-review-word"><strong>' + escapeHtml(word) + '</strong><span class="cloze-review-meaning">' + escapeHtml(meaning) + "</span>" +
+            (ok === false ? '<span class="cloze-review-flag">' + icon("x", 12) + " 填错</span>" : "") + "</p>" +
+          explain + yours +
+        "</div>" +
+      "</li>";
+    }).join("");
+    return '<div class="cloze-review">' +
+      '<div class="cloze-review-head"><span class="explain-label">' + icon("list", 14) + " 逐空对照 · 正确答案与词义</span>" +
+        '<span class="cloze-review-count">共 ' + n + " 空</span></div>" +
+      '<ol class="cloze-review-list">' + items + "</ol>" +
+    "</div>";
+  }
+
+  function renderWordGloss(q, cloze) {
+    const list = q.options.map(function (word, idx) {
+      const blankNo = q.answers.indexOf(idx) + 1;
+      const isAns = blankNo > 0;
+      const meaning = cloze.meanings && cloze.meanings[idx] ? cloze.meanings[idx] : "";
+      return '<li class="word-gloss-item' + (isAns ? " is-answer" : "") + '">' +
+        '<span class="word-gloss-letter">' + letterOf(idx) + "</span>" +
+        '<span class="word-gloss-body"><strong>' + escapeHtml(word) + "</strong><span>" + escapeHtml(meaning) + "</span></span>" +
+        (isAns ? '<em class="word-gloss-tag">第 ' + blankNo + " 空</em>" : '<em class="word-gloss-tag ghost">干扰项</em>') +
+      "</li>";
+    }).join("");
+    return '<div class="word-gloss">' +
+      '<div class="word-gloss-head"><span class="explain-label">' + icon("book", 14) + " 词库词义 · 全部 " + q.options.length + ' 个词</span><span class="word-gloss-note">标「第 N 空」的是正确答案，其余为干扰项</span></div>' +
+      '<ul class="word-gloss-list">' + list + "</ul>" +
+    "</div>";
+  }
+
+  function renderClozeFeedback(q, cloze, result) {
+    const n = clozeBlankCount(q);
+    const okN = typeof result.correctCount === "number" ? result.correctCount : q.answers.filter(function (a, i) { return result.chosen[i] === a; }).length;
+    const correct = !!result.correct;
+    let title = correct ? "全部填对，回答正确" : "还有空填错了，已收进错题本";
+    if (correct && result.justMastered) title = "全部填对，这道错题已掌握";
+    return '<div class="feedback ' + (correct ? "correct" : "wrong") + ' cloze-feedback">' +
+      '<div class="feedback-head">' +
+        '<span class="feedback-icon">' + icon(correct ? "check" : "x", 17) + "</span>" +
+        '<div><strong class="feedback-title">' + title + "</strong><p>填对 <strong class=\"ans-strong\">" + okN + " / " + n + "</strong> 空 · 每词只用一次，下面可以逐空对照答案、词义和解析。</p></div>" +
+      "</div>" +
+      renderClozeReviewList(q, cloze, result.chosen) +
+      renderWordGloss(q, cloze) +
+    "</div>";
   }
 
   /* ---------------- 渲染：答题 ---------------- */
@@ -1356,6 +1631,9 @@
   }
 
   function answerText(q) {
+    if (isCloze(q)) {
+      return "正确答案：" + q.answers.map(function (a, i) { return (i + 1) + ". " + q.options[a]; }).join("  ");
+    }
     if (isSingleAnswer(q)) {
       const idx = q.answers[0];
       return "正确答案：" + letterOf(idx) + ". " + q.options[idx];
@@ -1415,15 +1693,18 @@
     const draft = session.drafts && Array.isArray(session.drafts[q.id]) ? session.drafts[q.id] : [];
     const audio = q.audioId && SUBJECT.audios ? SUBJECT.audios[q.audioId] : null;
     const passage = q.type === "reading" && q.passageId && SUBJECT.passages ? SUBJECT.passages[q.passageId] : null;
-    const cloze = q.type === "cloze" && q.passageId && SUBJECT.cloze ? SUBJECT.cloze[q.passageId] : null;
+    const cloze = isCloze(q) ? SUBJECT.cloze[q.passageId] : null;
+    const cDraft = cloze ? clozeDraft(q) : null;
+    const cActive = cloze && !answered ? activeClozeBlank(q, cDraft) : -1;
 
     let modeHint = "按顺序作答";
     if (session.config.mode === "random") modeHint = "题目已乱序";
     else if (session.config.mode === "wrong") modeHint = "错题乱序复习";
     else if (session.config.mode === "single") modeHint = "单题巩固";
     else if (session.config.shuffleOptions) modeHint = "选项已乱序";
+    if (cloze && modeHint === "选项已乱序") modeHint = "词库顺序固定";
 
-    const optNote = q.type === "cloze" ? "词库固定" : (session.config.shuffleOptions ? "选项乱序" : "选项原序");
+    const optNote = cloze ? "词库固定，每词一次" : (session.config.shuffleOptions ? "选项乱序" : "选项原序");
     const scope = scopeText(session.config) + " · " + optNote;
 
     let nextLabel = "跳过本题";
@@ -1431,7 +1712,7 @@
     else if (session.index === total - 1) nextLabel = "查看结果";
 
     let hint = "";
-    if (q.type === "cloze") hint = answered ? "Enter 继续" : "快捷键 A–O / 1–9";
+    if (cloze) hint = answered ? "Enter 继续" : "A–O 填词 · Backspace 取回 · Enter 提交";
     else if (isMulti) hint = answered ? "Enter 继续" : "A–D 多选，Enter 提交";
     else hint = answered ? "Enter 继续" : "快捷键 A–D / 1–4";
 
@@ -1446,10 +1727,12 @@
         "</div>"
       : "";
 
-    const hintText = isMulti
-      ? "多选题：选出所有正确选项后点击「提交答案」"
-      : q.type === "cloze"
-        ? "选词填空：从词库中选出最恰当的词填入空格，点击即作答"
+    const clozeSubmit = cloze && !answered ? renderClozeActions(q, cDraft) : "";
+
+    const hintText = cloze
+      ? "选词填空：点词库里的词，它会自动填入当前空格；点已填的空格可把词取回重填；填满 10 空后统一提交"
+      : isMulti
+        ? "多选题：选出所有正确选项后点击「提交答案」"
         : q.type === "listening"
           ? "听力：先播放音频（可重听、调语速），再点击选项作答"
           : q.type === "reading"
@@ -1478,12 +1761,13 @@
           '<span class="q-index">' + (IS_EN ? "Q" + q.number : "原题 " + q.number) + "</span>" +
         "</div>" +
         (audio ? renderAudioPanel(q, audio) : "") +
-        (cloze ? renderClozePassage(q, cloze, result) : "") +
+        (cloze ? renderClozePassage(q, cloze, answered ? { answered: true, chosen: result.chosen } : { draft: cDraft, active: cActive }) : "") +
         (passage ? renderPassage(passage) : "") +
         '<div class="q-stem">' + formatInline(q.stem) + "</div>" +
-        renderChoiceOptions(q, order, result) +
+        (cloze ? (answered ? "" : renderClozeBank(q, cDraft)) : renderChoiceOptions(q, order, result)) +
         multiSubmit +
-        (answered ? renderFeedback(q, result, order) : answerHint) +
+        clozeSubmit +
+        (answered ? (cloze ? renderClozeFeedback(q, cloze, result) : renderFeedback(q, result, order)) : answerHint) +
       "</article>" +
       '<div class="quiz-footer">' +
         '<button type="button" class="btn btn-ghost" data-action="prev-question"' + (session.index === 0 ? " disabled" : "") + ">" + icon("arrowLeft") + " 上一题</button>" +
@@ -1496,10 +1780,15 @@
   /* ---------------- 渲染：错题本 ---------------- */
   function formatUserAnswer(q, ans) {
     if (!ans) return "—";
+    if (ans.kind === "cloze") {
+      const total = clozeBlankCount(q) || (ans.chosen ? ans.chosen.length : 0);
+      const okN = typeof ans.correctCount === "number" ? ans.correctCount : 0;
+      return "填对 " + okN + " / " + total + " 空";
+    }
     if (ans.kind === "single") {
       const idx = ans.chosenIndex;
       if (idx == null || !q.options[idx]) return "—";
-      return (q.type === "cloze" ? "" : letterOf(idx) + ". ") + truncate(q.options[idx], 42);
+      return letterOf(idx) + ". " + truncate(q.options[idx], 42);
     }
     if (ans.kind === "multi") {
       const chosen = (ans.chosen || []).slice().sort((a, b) => a - b);
@@ -1514,8 +1803,17 @@
     const chosen = ans ? (ans.kind === "single" ? [ans.chosenIndex] : ans.kind === "multi" ? (ans.chosen || []) : []) : [];
     const audio = q.audioId && SUBJECT.audios ? SUBJECT.audios[q.audioId] : null;
     const passage = q.type === "reading" && q.passageId && SUBJECT.passages ? SUBJECT.passages[q.passageId] : null;
-    const cloze = q.type === "cloze" && q.passageId && SUBJECT.cloze ? SUBJECT.cloze[q.passageId] : null;
-    const optionsHtml = '<div class="options' + (q.type === "multi" ? " multi" : "") + (q.type === "cloze" ? " bank" : "") + '">' + q.options.map((text, idx) => {
+    const cloze = isCloze(q) ? SUBJECT.cloze[q.passageId] : null;
+    if (cloze) {
+      const picked = ans && ans.kind === "cloze" && Array.isArray(ans.chosen) ? ans.chosen : null;
+      return '<div class="wrong-detail">' +
+        renderClozePassage(q, cloze, { answered: true, chosen: picked }) +
+        '<div class="detail-answer"><strong>你的上次作答：</strong>' + escapeHtml(formatUserAnswer(q, ans)) + "</div>" +
+        renderClozeReviewList(q, cloze, picked) +
+        renderWordGloss(q, cloze) +
+      "</div>";
+    }
+    const optionsHtml = '<div class="options' + (q.type === "multi" ? " multi" : "") + '">' + q.options.map((text, idx) => {
       const isCorrect = q.answers.indexOf(idx) >= 0;
       const isUserWrong = chosen.indexOf(idx) >= 0 && !isCorrect;
       const cls = isCorrect ? " correct" : isUserWrong ? " wrong" : " dim";
@@ -1526,7 +1824,6 @@
     return '<div class="wrong-detail">' +
       (audio ? renderAudioPanel(q, audio, { forceScript: true }) : "") +
       (passage ? renderPassage(passage) : "") +
-      (cloze ? renderClozePassage(q, cloze, { chosenIndex: ans && ans.kind === "single" ? ans.chosenIndex : null }) : "") +
       '<div class="q-stem">' + formatInline(q.stem) + "</div>" +
       optionsHtml +
       '<div class="detail-answer"><strong>你的上次作答：</strong>' + escapeHtml(userAnswer) + "</div>" +
@@ -1547,7 +1844,7 @@
         badge +
         '<span class="wrong-count">错 ' + rec.wrongCount + " 次</span>" +
       "</div>" +
-      '<h3 class="wrong-stem">' + escapeHtml(q.type === "cloze" && SUBJECT.cloze && SUBJECT.cloze[q.passageId] ? SUBJECT.cloze[q.passageId].title + " · 第 " + q.blankNo + " 空" : truncate(q.stem, 130)) + "</h3>" +
+      '<h3 class="wrong-stem">' + escapeHtml(isCloze(q) ? SUBJECT.cloze[q.passageId].title + "（" + clozeBlankCount(q) + " 空）" : truncate(q.stem, 130)) + "</h3>" +
       '<div class="wrong-meta-line"><span>最近作答：' + formatDateTime(rec.lastAt) + "</span><span>你的答案：<b>" + escapeHtml(formatUserAnswer(q, rec.lastAnswer)) + "</b></span></div>" +
       '<div class="wrong-actions">' +
         '<button type="button" class="btn btn-sm btn-primary-soft" data-action="practice-one" data-qid="' + q.id + '">' + icon("play", 14) + " 练这题</button>" +
@@ -1906,13 +2203,42 @@
     else if (s.accuracy >= 75) verdict = "不错，离全对只差一点。";
     else if (s.accuracy >= 60) verdict = "基础在线，把错题再巩固一下。";
 
+    const clozeMap = {};
+    (s.clozeReview || []).forEach(function (cr) { clozeMap[cr.id] = cr; });
+
     const wrongItems = s.wrongIds.map((id) => {
       const q = byId[id];
       if (!q) return "";
+      let title = truncate(q.stem, 100);
+      let sub = q.typeLabel + " · " + escapeHtml(chapterBadge(q.chapter)) + " · " + escapeHtml(truncate(answerText(q), 90));
+      if (isCloze(q)) {
+        const cr = clozeMap[id];
+        title = "选词填空 · " + SUBJECT.cloze[q.passageId].title;
+        sub = "选词填空 · " + escapeHtml(chapterBadge(q.chapter)) + " · 填对 " + (cr && cr.chosen ? cr.correctCount : 0) + " / " + clozeBlankCount(q) + " 空";
+      }
       return '<div class="summary-wrong-item">' +
-        '<div><p>' + escapeHtml(truncate(q.stem, 100)) + "</p><span>" + q.typeLabel + " · " + escapeHtml(chapterBadge(q.chapter)) + " · " + escapeHtml(truncate(answerText(q), 90)) + "</span></div>" +
+        '<div><p>' + escapeHtml(title) + "</p><span>" + sub + "</span></div>" +
         '<button type="button" class="btn btn-sm btn-ghost" data-action="practice-one" data-qid="' + q.id + '">练这题</button>' +
       "</div>";
+    }).join("");
+
+    const clozeRecaps = (s.clozeReview || []).map(function (cr) {
+      const q = byId[cr.id];
+      if (!q || !isCloze(q)) return "";
+      const cloze = SUBJECT.cloze[q.passageId];
+      const chosen = Array.isArray(cr.chosen) ? cr.chosen : null;
+      const okN = chosen ? q.answers.filter(function (a, i) { return chosen[i] === a; }).length : 0;
+      const status = !cr.answered
+        ? '<span class="badge badge-pending">未作答</span>'
+        : okN === cr.total
+          ? '<span class="badge badge-mastered">' + icon("check", 12) + " 全部填对</span>"
+          : '<span class="badge badge-pending">填对 ' + okN + " / " + cr.total + " 空</span>";
+      return '<details class="cloze-recap" open>' +
+        '<summary><span class="cloze-recap-title">' + escapeHtml(cloze.title) + '</span><span class="cloze-recap-meta">' + escapeHtml(chapterBadge(q.chapter)) + " · " + cr.total + " 空</span>" + status + "</summary>" +
+        renderClozePassage(q, cloze, { answered: true, chosen: chosen }) +
+        renderClozeReviewList(q, cloze, chosen) +
+        renderWordGloss(q, cloze) +
+      "</details>";
     }).join("");
 
     return (
@@ -1940,6 +2266,9 @@
       (s.wrongIds.length
         ? '<section class="panel summary-wrong"><div class="panel-head"><h3>本次答错的题</h3><span class="muted">' + s.wrongIds.length + " 题</span></div>" + wrongItems + "</section>"
         : '<div class="panel summary-wrong"><div class="recent-empty"><span class="mini-ring">' + icon("check") + "</span><span>" + (s.correct + s.wrong > 0 ? "已作答的题目全部正确，保持这个手感。" : "没有答错的题目。") + "</span></div></div>") +
+      (clozeRecaps
+        ? '<section class="panel summary-cloze"><div class="panel-head"><h3>选词填空回顾</h3><span class="muted">' + (s.clozeReview || []).length + " 篇 · 结算后展示每空答案、解析与词语意思</span></div>" + clozeRecaps + "</section>"
+        : "") +
       '<div class="summary-actions">' +
         (isWrongMode
           ? '<button type="button" class="btn btn-primary" data-action="review-wrong">' + icon("rotate") + ' 继续复习未掌握</button><a class="btn btn-ghost" href="#/wrong">返回错题本</a>'
@@ -2092,6 +2421,18 @@
       case "submit-multi":
         submitMulti();
         break;
+      case "cloze-word":
+        pickClozeWord(Number(actionEl.dataset.orig));
+        break;
+      case "cloze-blank":
+        clearClozeBlank(Number(actionEl.dataset.blank));
+        break;
+      case "cloze-clear":
+        clearClozeAll();
+        break;
+      case "submit-cloze":
+        submitCloze();
+        break;
       case "prev-question":
         prevQuestion();
         break;
@@ -2222,10 +2563,15 @@
       return;
     }
     if (e.key === "Enter") {
-      if (act === "next-question" || act === "prev-question" || act === "exit-quiz" || act === "submit-multi") return;
+      if (act === "next-question" || act === "prev-question" || act === "exit-quiz" || act === "submit-multi" || act === "submit-cloze") return;
       if (result) {
         e.preventDefault();
         nextQuestion();
+        return;
+      }
+      if (isCloze(q)) {
+        e.preventDefault();
+        submitCloze();
         return;
       }
       if (q.type === "multi") {
@@ -2238,11 +2584,26 @@
     if (!result) {
       const k = e.key.toLowerCase();
       const letterKeys = "abcdefghijklmno";
+      const order = getOrder(q);
+      if (isCloze(q)) {
+        if (e.key === "Backspace" || e.key === "Delete") {
+          e.preventDefault();
+          clearClozeActive(q);
+          return;
+        }
+        let cpos = -1;
+        if (k.length === 1 && letterKeys.indexOf(k) >= 0) cpos = letterKeys.indexOf(k);
+        else if (/^[1-9]$/.test(k)) cpos = Number(k) - 1;
+        if (cpos >= 0 && cpos < order.length) {
+          e.preventDefault();
+          pickClozeWord(order[cpos]);
+        }
+        return;
+      }
       let pos = -1;
       if (k.length === 1 && letterKeys.indexOf(k) >= 0) pos = letterKeys.indexOf(k);
       else if (/^[1-9]$/.test(k)) pos = Number(k) - 1;
       if (pos >= 0) {
-        const order = getOrder(q);
         if (pos < order.length) {
           e.preventDefault();
           if (isSingleAnswer(q)) answerSingle(order[pos]);
