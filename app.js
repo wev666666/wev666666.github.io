@@ -232,6 +232,12 @@
       if (state.lastSummary && Array.isArray(state.lastSummary.wrongIds) && state.lastSummary.wrongIds.some((id) => !byId[id])) {
         state.lastSummary = null;
       }
+      if (state.lastSummary) {
+        const staleReview = (list) => Array.isArray(list) && list.some((item) => !item || !byId[item.id]);
+        if (staleReview(state.lastSummary.clozeReview) || staleReview(state.lastSummary.listenReview)) {
+          state.lastSummary = null;
+        }
+      }
       return state;
     } catch (err) {
       return base;
